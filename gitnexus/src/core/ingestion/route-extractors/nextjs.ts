@@ -40,9 +40,13 @@ export function nextjsFileToRouteURL(filePath: string): string | null {
 // - Returns null for URLs that cannot be statically resolved (string
 //   concatenation, function calls, non-API paths).
 export function normalizeFetchURL(rawURL: string): string | null {
-  let url = rawURL.split('?')[0];
-  url = url.replace(/\$\{[^}]+\}/g, '[param]');
+  let url = rawURL.split(/[?#]/)[0];
   url = url.replace(/^`|`$/g, '');
+  // Strip a trailing template interpolation attached directly to a non-slash
+  // path character (e.g. `/api/season${q}` where `q` holds `?look=pitch` or `""`)
+  // before turning path-segment interpolations (`/${id}`) into `[param]`.
+  url = url.replace(/([^/])\$\{[^}]+\}$/, '$1');
+  url = url.replace(/\$\{[^}]+\}/g, '[param]');
   // Strip file extensions from URLs (PHP projects use /api/upload.php but routes are /api/upload)
   url = url.replace(/\.(php|asp|aspx|jsp|cgi)$/, '');
 

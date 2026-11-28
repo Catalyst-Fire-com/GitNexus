@@ -41,6 +41,7 @@ const TEST_PATH_SUBSTRINGS: readonly string[] = [
   '/testing/',
   '/spec/',
   '/test_',
+  '/scripts/test-',
   '/conftest.',
   '/uitests/',
   '.tests/',

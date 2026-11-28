@@ -268,4 +268,105 @@ describe('routes phase — definition-level HANDLES_ROUTE', () => {
       await fs.rm(repoPath, { recursive: true, force: true });
     }
   });
+
+  it('skips test/script fixtures, resolves generic fetch wrapper calls, and extracts conditional/helper shapes', async () => {
+    const workerFile = 'af/src/worker.ts';
+    const workspaceFile = 'af/site/src/Workspace.tsx';
+    const gateFile = 'af/site/src/Gate.tsx';
+    const testScriptFile = 'scripts/test-fetch-api-reference.mjs';
+    const workerSource = [
+      'const jsonNoStore = (body: unknown, status = 200) => Response.json(body, { status });',
+      'export default {',
+      '  async fetch(request: Request) {',
+      '    const { pathname } = new URL(request.url);',
+      '    if (pathname === "/api/season") {',
+      '      if (!ok) return jsonNoStore({ ok: false, unavailable: true, why: "down" }, 503);',
+      '      return Response.json({ subscriber: !meets, paying: false, offer, ...(subscription_ask ? { subscription_ask } : {}) });',
+      '    }',
+      '    return new Response("Not found", { status: 404 });',
+      '  },',
+      '};',
+    ].join('\n');
+    const workspaceSource = [
+      'const readSiteJson = <T,>(url: string) => fetch(url).then((r) => r.json() as Promise<T>);',
+      'export async function load() {',
+      '  return readSiteJson<{ subscriber?: boolean }>("/api/season");',
+      '}',
+    ].join('\n');
+    const gateSource = 'export const seasonNow = (q: string) => fetch(`/api/season${q}`);\n';
+    const testScriptSource = 'switch (request.url) { case "/valid": break; }\n';
+
+    const fetchId = `Method:${workerFile}:fetch`;
+    const seasonKey = routeNodeKey(undefined, '/api/season');
+    const validKey = routeNodeKey(undefined, '/valid');
+    const repoPath = await fs.mkdtemp(path.join(os.tmpdir(), 'gitnexus-route-wrapper-test-'));
+    await fs.mkdir(path.join(repoPath, 'af', 'src'), { recursive: true });
+    await fs.mkdir(path.join(repoPath, 'af', 'site', 'src'), { recursive: true });
+    await fs.mkdir(path.join(repoPath, 'scripts'), { recursive: true });
+    await fs.writeFile(path.join(repoPath, workerFile), workerSource);
+    await fs.writeFile(path.join(repoPath, workspaceFile), workspaceSource);
+    await fs.writeFile(path.join(repoPath, gateFile), gateSource);
+    await fs.writeFile(path.join(repoPath, testScriptFile), testScriptSource);
+
+    const graph = createKnowledgeGraph();
+    graph.addNode({
+      id: fetchId,
+      label: 'Method',
+      properties: { name: 'fetch', filePath: workerFile, startLine: 1, endLine: 10 },
+    });
+
+    const parseOutput = {
+      allPaths: [workerFile, workspaceFile, gateFile, testScriptFile],
+      allFetchCalls: [{ filePath: gateFile, fetchURL: '`/api/season${q}`', lineNumber: 1 }],
+      allFetchWrapperDefs: [{ filePath: workspaceFile, functionName: 'readSiteJson' }],
+      allExtractedRoutes: [],
+      allDecoratorRoutes: [
+        {
+          filePath: workerFile,
+          routePath: '/api/season',
+          httpMethod: '',
+          decoratorName: 'dispatch-guard-route',
+          source: 'dispatch-guard-route',
+          lineNumber: 5,
+          handlerName: 'fetch',
+        },
+        {
+          filePath: testScriptFile,
+          routePath: '/valid',
+          httpMethod: '',
+          decoratorName: 'dispatch-guard-route',
+          source: 'dispatch-guard-route',
+          lineNumber: 1,
+        },
+      ],
+      routeHandlerSymbols: new Map([[seasonKey, fetchId]]),
+    } as unknown as ParseOutput;
+
+    try {
+      const { routeRegistry } = await routesPhase.execute(
+        { repoPath, graph, onProgress: () => {}, pipelineStart: Date.now() },
+        new Map([['parse', { phaseName: 'parse', output: parseOutput, durationMs: 0 }]]),
+      );
+      expect(routeRegistry.has(validKey)).toBe(false);
+      expect(graph.getNode(generateId('Route', validKey))).toBeUndefined();
+
+      const seasonNodeId = generateId('Route', seasonKey);
+      const seasonNode = graph.getNode(seasonNodeId);
+      expect(seasonNode?.properties.responseKeys).toEqual([
+        'subscriber',
+        'paying',
+        'offer',
+        'subscription_ask',
+      ]);
+      expect(seasonNode?.properties.errorKeys).toEqual(['ok', 'unavailable', 'why']);
+
+      const fetchesSources = graph.relationships
+        .filter((rel) => rel.type === 'FETCHES' && rel.targetId === seasonNodeId)
+        .map((rel) => rel.sourceId);
+      expect(fetchesSources).toContain(generateId('File', gateFile));
+      expect(fetchesSources).toContain(generateId('File', workspaceFile));
+    } finally {
+      await fs.rm(repoPath, { recursive: true, force: true });
+    }
+  });
 });

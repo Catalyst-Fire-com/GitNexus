@@ -1,5 +1,8 @@
 import { describe, it, expect } from 'vitest';
-import { extractResponseShapes } from '../../src/core/ingestion/route-extractors/response-shapes.js';
+import {
+  extractJsonResponseHelpers,
+  extractResponseShapes,
+} from '../../src/core/ingestion/route-extractors/response-shapes.js';
 import { extractConsumerAccessedKeys } from '../../src/core/ingestion/call-processor.js';
 
 describe('extractResponseShapes', () => {
@@ -100,6 +103,51 @@ describe('extractResponseShapes', () => {
     const content = `return Response.json({ok});`;
     const result = extractResponseShapes(content);
     expect(result.responseKeys).toEqual(['ok']);
+  });
+
+  it('extracts keys from conditional object spreads without leaking nested or call-arg keys', () => {
+    const content = `
+      return Response.json({
+        ...cameFor(touch),
+        ...fn({ notTopLevel: true }),
+        subscriber: !meets,
+        paying: row.status === 'paying',
+        offer,
+        ...(subscription_ask ? { subscription_ask } : {}),
+        ...(explored ? { explored } : {}),
+        ...(until ? { free_until: new Date(until).toISOString() } : {}),
+        ...(asks && approveUrl ? { asks: { ...asks, approve_url: approveUrl } } : {}),
+        ...(approvalState ? { approval_state: approvalState } : {}),
+        ...(items.some((x) => { return x.ok; }) ? { has_ok: true } : {}),
+      });
+    `;
+    const result = extractResponseShapes(content);
+    expect(result.responseKeys).toEqual([
+      'subscriber',
+      'paying',
+      'offer',
+      'subscription_ask',
+      'explored',
+      'free_until',
+      'asks',
+      'approval_state',
+      'has_ok',
+    ]);
+  });
+
+  it('extracts shapes and status codes from same-file JSON response helpers', () => {
+    const fileContent = `
+      const jsonNoStore = (body: unknown, status = 200) =>
+        Response.json(body, { status, headers: { 'Cache-Control': 'no-store' } });
+      if (!ok) {
+        return jsonNoStore({ ok: false, unavailable: true, why: 'busy' }, 503);
+      }
+      return Response.json({ subscriber: true });
+    `;
+    const helpers = extractJsonResponseHelpers(fileContent);
+    const result = extractResponseShapes(fileContent, helpers);
+    expect(result.responseKeys).toEqual(['subscriber']);
+    expect(result.errorKeys).toEqual(['ok', 'unavailable', 'why']);
   });
 });
 

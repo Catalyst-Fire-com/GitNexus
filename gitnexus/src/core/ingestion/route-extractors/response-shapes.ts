@@ -22,13 +22,19 @@ function buildShapeResult(
   };
 }
 
+export interface JsonResponseHelperSpec {
+  readonly bodyArgIndex: number;
+  readonly statusArgIndex?: number;
+}
+
 /**
- * Detect an HTTP status code associated with a .json() call.
+ * Detect an HTTP status code associated with a .json() or helper call.
  */
 export function detectStatusCode(
   content: string,
   jsonMatchPos: number,
   closingBracePos: number,
+  statusArgIndex?: number,
 ): number | undefined {
   const lookbackStart = Math.max(0, jsonMatchPos - 200);
   const before = content.slice(lookbackStart, jsonMatchPos);
@@ -41,6 +47,12 @@ export function detectStatusCode(
     const secondArgMatch = afterFirstArg.match(/^\s*,\s*\{[^}]*status\s*:\s*(\d{3})/);
     if (secondArgMatch) {
       return parseInt(secondArgMatch[1], 10);
+    }
+    if (statusArgIndex === 1) {
+      const bareStatusMatch = afterFirstArg.match(/^\s*,\s*(\d{3})\b/);
+      if (bareStatusMatch) {
+        return parseInt(bareStatusMatch[1], 10);
+      }
     }
   }
   const extendedBefore = content.slice(Math.max(0, jsonMatchPos - 300), jsonMatchPos);
@@ -175,27 +187,37 @@ function skipWhitespaceAndComments(content: string, idx: number): number {
   return p;
 }
 
-/**
- * Find the opening `{` of the first argument in a `.json(...)` call, stopping
- * before `)` or a top-level `,` (so `Response.json(body, { headers })` does not
- * scan the `ResponseInit` options object as response body keys).
- */
-function findFirstArgObjectStart(content: string, startIdx: number): number {
-  let parenDepth = 0;
-  let bracketDepth = 0;
-  let inString: string | null = null;
-  let canStartRegex = true;
-
-  for (let i = startIdx; i < content.length; i++) {
+/** Skip a JS/TS string or template literal starting at `quoteIdx`, returning its closing quote index. */
+function skipStringOrTemplateLiteral(content: string, quoteIdx: number): number {
+  const quote = content[quoteIdx];
+  for (let i = quoteIdx + 1; i < content.length; i++) {
     const ch = content[i];
-    if (inString) {
-      if (ch === '\\') {
-        i++;
-        continue;
-      }
-      if (ch === inString) inString = null;
+    if (ch === '\\') {
+      i++;
       continue;
     }
+    if (quote === '`' && ch === '$' && content[i + 1] === '{') {
+      const closeBrace = scanBalancedDelimiter(content, i + 1, '{');
+      if (closeBrace === -1) return content.length - 1;
+      i = closeBrace;
+      continue;
+    }
+    if (ch === quote) return i;
+  }
+  return content.length - 1;
+}
+
+/**
+ * Scan from an opening delimiter (`(`, `{`, or `[`) to its matching closing delimiter,
+ * respecting strings, template `${...}` interpolations, comments, and regex literals.
+ */
+function scanBalancedDelimiter(content: string, openIdx: number, openCh: '(' | '{' | '['): number {
+  const closeCh = openCh === '(' ? ')' : openCh === '{' ? '}' : ']';
+  let depth = 0;
+  let canStartRegex = true;
+
+  for (let i = openIdx; i < content.length; i++) {
+    const ch = content[i];
     if (ch === '/' && content[i + 1] === '/') {
       while (i < content.length && content[i] !== '\n') i++;
       continue;
@@ -211,38 +233,29 @@ function findFirstArgObjectStart(content: string, startIdx: number): number {
       continue;
     }
     if (ch === '"' || ch === "'" || ch === '`') {
-      inString = ch;
+      i = skipStringOrTemplateLiteral(content, i);
       canStartRegex = false;
       continue;
     }
-    if (ch === '{' && parenDepth === 0 && bracketDepth === 0) {
-      return i;
-    }
-    if (ch === '(') {
-      parenDepth++;
+    if (ch === openCh) {
+      depth++;
       canStartRegex = true;
       continue;
     }
-    if (ch === ')') {
-      if (parenDepth === 0) return -1;
-      parenDepth--;
+    if (ch === closeCh) {
+      depth--;
+      if (depth === 0) return i;
       canStartRegex = false;
       continue;
     }
-    if (ch === '[') {
-      bracketDepth++;
-      canStartRegex = true;
+    if (/[a-zA-Z_$]/.test(ch)) {
+      let end = i + 1;
+      while (end < content.length && /[a-zA-Z0-9_$]/.test(content[end])) end++;
+      canStartRegex = REGEX_PREFIX_KEYWORDS.has(content.slice(i, end));
+      i = end - 1;
       continue;
     }
-    if (ch === ']') {
-      if (bracketDepth > 0) bracketDepth--;
-      canStartRegex = false;
-      continue;
-    }
-    if (ch === ',' && parenDepth === 0 && bracketDepth === 0) {
-      return -1;
-    }
-    if ('?:=!&|~^+-*%<>;'.includes(ch)) {
+    if ('([,;:?=!&|~^+-*%<>{'.includes(ch)) {
       canStartRegex = true;
     } else if (!/\s/.test(ch)) {
       canStartRegex = false;
@@ -252,198 +265,379 @@ function findFirstArgObjectStart(content: string, startIdx: number): number {
 }
 
 /**
+ * Find the opening `{` of the `targetArgIndex`-th argument in a call starting after `(`,
+ * stopping before `)` or any non-object argument at that position (so `Response.json(body, { headers })`
+ * does not scan `ResponseInit` options as response body keys).
+ */
+function findArgObjectStart(content: string, startIdx: number, targetArgIndex = 0): number {
+  let argIndex = 0;
+  let i = skipWhitespaceAndComments(content, startIdx);
+
+  while (i < content.length) {
+    const ch = content[i];
+    if (ch === ')') return -1;
+    if (argIndex === targetArgIndex) {
+      return ch === '{' ? i : -1;
+    }
+    if (ch === '"' || ch === "'" || ch === '`') {
+      i = skipStringOrTemplateLiteral(content, i) + 1;
+      continue;
+    }
+    if (ch === '/' && content[i + 1] === '/') {
+      while (i < content.length && content[i] !== '\n') i++;
+      continue;
+    }
+    if (ch === '/' && content[i + 1] === '*') {
+      const end = content.indexOf('*/', i + 2);
+      i = end === -1 ? content.length : end + 2;
+      continue;
+    }
+    if (ch === '(' || ch === '{' || ch === '[') {
+      const closeIdx = scanBalancedDelimiter(content, i, ch);
+      if (closeIdx === -1) return -1;
+      i = closeIdx + 1;
+      continue;
+    }
+    if (ch === ',') {
+      argIndex++;
+      i = skipWhitespaceAndComments(content, i + 1);
+      continue;
+    }
+    i++;
+  }
+  return -1;
+}
+
+/** Skip a property value or expression until the next top-level `,` or `}`. */
+function skipToTopLevelCommaOrBrace(content: string, startIdx: number): number {
+  let canStartRegex = true;
+  for (let i = startIdx; i < content.length; i++) {
+    const ch = content[i];
+    if (ch === '/' && content[i + 1] === '/') {
+      while (i < content.length && content[i] !== '\n') i++;
+      continue;
+    }
+    if (ch === '/' && content[i + 1] === '*') {
+      const end = content.indexOf('*/', i + 2);
+      i = end === -1 ? content.length - 1 : end + 1;
+      continue;
+    }
+    if (ch === '/' && canStartRegex) {
+      i = skipRegexLiteral(content, i);
+      canStartRegex = false;
+      continue;
+    }
+    if (ch === '"' || ch === "'" || ch === '`') {
+      i = skipStringOrTemplateLiteral(content, i);
+      canStartRegex = false;
+      continue;
+    }
+    if (ch === '(' || ch === '[' || ch === '{') {
+      const closeIdx = scanBalancedDelimiter(content, i, ch);
+      if (closeIdx === -1) return content.length;
+      i = closeIdx;
+      canStartRegex = false;
+      continue;
+    }
+    if (ch === ',' || ch === '}') {
+      return i;
+    }
+    if (/[a-zA-Z_$]/.test(ch)) {
+      let end = i + 1;
+      while (end < content.length && /[a-zA-Z0-9_$]/.test(content[end])) end++;
+      canStartRegex = REGEX_PREFIX_KEYWORDS.has(content.slice(i, end));
+      i = end - 1;
+      continue;
+    }
+    if ('?:=!&|~^+-*%<>;'.includes(ch)) {
+      canStartRegex = true;
+    } else if (!/\s/.test(ch)) {
+      canStartRegex = false;
+    }
+  }
+  return content.length;
+}
+
+/**
+ * Extract top-level keys contributed by object literals inside a spread expression
+ * such as `...(cond ? { a, b: 1 } : {})` or `...(cond && { c: 2 })`, while ignoring
+ * function calls like `...cameFor(touch)` or `...fn({ notAKey: 1 })`.
+ */
+function extractSpreadExpressionKeys(
+  content: string,
+  start: number,
+  end: number,
+  outKeys: string[],
+): void {
+  let lastToken: 'op' | 'ident' | 'close' | 'arrow' = 'op';
+
+  for (let i = start; i < end; i++) {
+    const ch = content[i];
+    if (/\s/.test(ch)) continue;
+    if (ch === '/' && content[i + 1] === '/') {
+      while (i < end && content[i] !== '\n') i++;
+      continue;
+    }
+    if (ch === '/' && content[i + 1] === '*') {
+      const commentEnd = content.indexOf('*/', i + 2);
+      i = commentEnd === -1 ? end - 1 : Math.min(end - 1, commentEnd + 1);
+      continue;
+    }
+    if (ch === '/' && lastToken === 'op') {
+      i = skipRegexLiteral(content, i);
+      lastToken = 'close';
+      continue;
+    }
+    if (ch === '"' || ch === "'" || ch === '`') {
+      i = skipStringOrTemplateLiteral(content, i);
+      lastToken = 'close';
+      continue;
+    }
+    if (ch === '(') {
+      if (lastToken === 'ident' || lastToken === 'close') {
+        const closeParen = scanBalancedDelimiter(content, i, '(');
+        if (closeParen === -1) return;
+        i = closeParen;
+        lastToken = 'close';
+      } else {
+        lastToken = 'op';
+      }
+      continue;
+    }
+    if (ch === ')') {
+      lastToken = 'close';
+      continue;
+    }
+    if (ch === '[') {
+      const closeBracket = scanBalancedDelimiter(content, i, '[');
+      if (closeBracket === -1) return;
+      i = closeBracket;
+      lastToken = 'close';
+      continue;
+    }
+    if (ch === '{') {
+      if (lastToken === 'op') {
+        const closingBrace = extractObjectLiteralKeys(content, i, outKeys);
+        if (closingBrace === -1) return;
+        i = closingBrace;
+      } else {
+        const closeBrace = scanBalancedDelimiter(content, i, '{');
+        if (closeBrace === -1) return;
+        i = closeBrace;
+      }
+      lastToken = 'close';
+      continue;
+    }
+    if (ch === '=' && content[i + 1] === '>') {
+      i++;
+      lastToken = 'arrow';
+      continue;
+    }
+    if (/[a-zA-Z_$]/.test(ch)) {
+      let identEnd = i + 1;
+      while (identEnd < end && /[a-zA-Z0-9_$]/.test(content[identEnd])) identEnd++;
+      const word = content.slice(i, identEnd);
+      lastToken = REGEX_PREFIX_KEYWORDS.has(word) ? 'op' : 'ident';
+      i = identEnd - 1;
+      continue;
+    }
+    if ('?:=!&|~^+-*%<>,'.includes(ch)) {
+      lastToken = 'op';
+    } else {
+      lastToken = 'close';
+    }
+  }
+}
+
+/**
+ * Extract top-level property keys from a JS/TS object literal starting at `openBraceIdx`.
+ * Returns the index of its matching `}`, or `-1` if unbalanced.
+ */
+function extractObjectLiteralKeys(
+  content: string,
+  openBraceIdx: number,
+  outKeys: string[],
+): number {
+  let i = openBraceIdx + 1;
+  while (i < content.length) {
+    i = skipWhitespaceAndComments(content, i);
+    if (i >= content.length) return -1;
+    const ch = content[i];
+    if (ch === '}') return i;
+    if (ch === ',') {
+      i++;
+      continue;
+    }
+    if (content.startsWith('...', i)) {
+      const spreadStart = i + 3;
+      const spreadEnd = skipToTopLevelCommaOrBrace(content, spreadStart);
+      extractSpreadExpressionKeys(content, spreadStart, spreadEnd, outKeys);
+      i = spreadEnd;
+      continue;
+    }
+    if (ch === '"' || ch === "'" || ch === '`') {
+      const strEnd = skipStringOrTemplateLiteral(content, i);
+      const p = skipWhitespaceAndComments(content, strEnd + 1);
+      if (content[p] === ':') {
+        const rawKey = content.slice(i + 1, strEnd);
+        if (ch !== '`' || !rawKey.includes('${')) {
+          outKeys.push(rawKey);
+        }
+        i = skipToTopLevelCommaOrBrace(content, p + 1);
+      } else {
+        i = skipToTopLevelCommaOrBrace(content, p);
+      }
+      continue;
+    }
+    if (ch === '[') {
+      const closeBracket = scanBalancedDelimiter(content, i, '[');
+      if (closeBracket === -1) return -1;
+      i = skipToTopLevelCommaOrBrace(content, closeBracket + 1);
+      continue;
+    }
+    if (/[a-zA-Z_$]/.test(ch)) {
+      let identEnd = i + 1;
+      while (identEnd < content.length && /[a-zA-Z0-9_$]/.test(content[identEnd])) {
+        identEnd++;
+      }
+      const key = content.slice(i, identEnd);
+      const p = skipWhitespaceAndComments(content, identEnd);
+      const nextCh = content[p];
+      if (nextCh === ':') {
+        outKeys.push(key);
+        i = skipToTopLevelCommaOrBrace(content, p + 1);
+      } else if (nextCh === ',' || nextCh === '}') {
+        if (!NON_KEY_SHORTHAND_IDENTIFIERS.has(key)) {
+          outKeys.push(key);
+        }
+        i = p;
+      } else {
+        i = skipToTopLevelCommaOrBrace(content, p);
+      }
+      continue;
+    }
+    i = skipToTopLevelCommaOrBrace(content, i + 1);
+  }
+  return -1;
+}
+
+function escapeShapeRegex(s: string): string {
+  return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function splitTopLevelParams(paramsText: string): string[] {
+  const params: string[] = [];
+  let depth = 0;
+  let start = 0;
+  for (let i = 0; i < paramsText.length; i++) {
+    const ch = paramsText[i];
+    if (ch === '(' || ch === '[' || ch === '{' || ch === '<') depth++;
+    else if ((ch === ')' || ch === ']' || ch === '}' || ch === '>') && depth > 0) depth--;
+    else if (ch === ',' && depth === 0) {
+      params.push(paramsText.slice(start, i));
+      start = i + 1;
+    }
+  }
+  params.push(paramsText.slice(start));
+  return params
+    .map((p) =>
+      p
+        .replace(/^\s*(?:\.\.\.)?/, '')
+        .split(/[:=]/)[0]
+        .trim(),
+    )
+    .filter((name) => /^[a-zA-Z_$][a-zA-Z0-9_$]*$/.test(name));
+}
+
+/**
+ * Find same-file thin JSON response wrapper helpers such as
+ * `const jsonNoStore = (body, status = 200) => Response.json(body, { status, ... })`.
+ */
+export function extractJsonResponseHelpers(content: string): Map<string, JsonResponseHelperSpec> {
+  const helpers = new Map<string, JsonResponseHelperSpec>();
+  const helperPatterns = [
+    /(?:const|let|var)\s+([a-zA-Z_$][a-zA-Z0-9_$]*)\s*=\s*\(([^)]*)\)\s*(?::[^=>\n]+)?=>\s*(?:\{\s*return\s+)?(?:[a-zA-Z_$][a-zA-Z0-9_$.]*\.)?json\s*\(([^)]*)\)/g,
+    /function\s+([a-zA-Z_$][a-zA-Z0-9_$]*)\s*\(([^)]*)\)[^{]*\{\s*return\s+(?:[a-zA-Z_$][a-zA-Z0-9_$.]*\.)?json\s*\(([^)]*)\)/g,
+  ];
+
+  for (const pattern of helperPatterns) {
+    let m: RegExpExecArray | null;
+    while ((m = pattern.exec(content)) !== null) {
+      const fnName = m[1];
+      const params = splitTopLevelParams(m[2]);
+      const jsonArgs = m[3].trim();
+      if (params.length === 0 || !jsonArgs) continue;
+      const firstComma = jsonArgs.indexOf(',');
+      const bodyArg = (firstComma === -1 ? jsonArgs : jsonArgs.slice(0, firstComma)).trim();
+      const bodyArgIndex = params.indexOf(bodyArg);
+      if (bodyArgIndex === -1) continue;
+
+      let statusArgIndex: number | undefined;
+      if (firstComma !== -1) {
+        const restArgs = jsonArgs.slice(firstComma + 1);
+        for (let idx = 0; idx < params.length; idx++) {
+          if (idx === bodyArgIndex) continue;
+          const param = params[idx];
+          if (
+            new RegExp(`\\bstatus\\s*(?::\\s*${escapeShapeRegex(param)}\\b|[,}])`).test(restArgs)
+          ) {
+            statusArgIndex = idx;
+            break;
+          }
+        }
+      }
+      helpers.set(fnName, {
+        bodyArgIndex,
+        ...(statusArgIndex !== undefined ? { statusArgIndex } : {}),
+      });
+    }
+  }
+  return helpers;
+}
+
+/**
  * Extract response shapes from JS/TS handler file content.
  */
-export function extractResponseShapes(content: string): {
+export function extractResponseShapes(
+  content: string,
+  jsonHelpers?: ReadonlyMap<string, JsonResponseHelperSpec>,
+): {
   responseKeys?: string[];
   errorKeys?: string[];
 } {
   const successKeys: string[] = [];
   const errKeys: string[] = [];
-  const jsonPattern = /\.json\s*\(/g;
-  let jsonMatch;
-  while ((jsonMatch = jsonPattern.exec(content)) !== null) {
-    const matchPos = jsonMatch.index;
-    const startIdx = matchPos + jsonMatch[0].length;
-    const i = findFirstArgObjectStart(content, startIdx);
-    if (i === -1) continue;
-    const callKeys: string[] = [];
-    let depth = 0;
-    let parenDepth = 0;
-    let bracketDepth = 0;
-    let expectingKey = true;
-    let canStartRegex = true;
-    let inString: string | null = null;
-    let closingBracePos = -1;
-    for (let j = i; j < content.length; j++) {
-      const ch = content[j];
-      if (inString) {
-        if (ch === '\\') {
-          j++;
-          continue;
-        }
-        if (ch === inString) inString = null;
-        continue;
-      }
-      if (ch === '/' && content[j + 1] === '/') {
-        while (j < content.length && content[j] !== '\n') j++;
-        continue;
-      }
-      if (ch === '/' && content[j + 1] === '*') {
-        const end = content.indexOf('*/', j + 2);
-        j = end === -1 ? content.length - 1 : end + 1;
-        continue;
-      }
-      if (ch === '/' && canStartRegex) {
-        j = skipRegexLiteral(content, j);
-        canStartRegex = false;
-        continue;
-      }
-      if (ch === '"' || ch === "'" || ch === '`') {
-        // Quoted string at top-level key position before ':' is a property key (e.g., { 'courses': data })
-        if (depth === 1 && parenDepth === 0 && bracketDepth === 0 && expectingKey) {
-          const quote = ch;
-          const strStart = j + 1;
-          let strEnd = -1;
-          for (let s = strStart; s < content.length; s++) {
-            if (content[s] === '\\') {
-              s++;
-              continue;
-            }
-            if (content[s] === quote) {
-              strEnd = s;
-              break;
-            }
-          }
-          if (strEnd !== -1) {
-            const p = skipWhitespaceAndComments(content, strEnd + 1);
-            if (content[p] === ':') {
-              callKeys.push(content.slice(strStart, strEnd));
-              expectingKey = false;
-              canStartRegex = true;
-              j = p;
-              continue;
-            }
-            expectingKey = false;
-            canStartRegex = false;
-            j = strEnd;
-            continue;
-          }
-        }
-        inString = ch;
-        canStartRegex = false;
-        continue;
-      }
-      if (ch === '{') {
-        depth++;
-        if (depth === 1) expectingKey = true;
-        canStartRegex = true;
-        continue;
-      }
-      if (ch === '}') {
-        depth--;
-        if (depth === 0) {
-          closingBracePos = j;
-          break;
-        }
-        canStartRegex = false;
-        continue;
-      }
-      if (ch === '(') {
-        parenDepth++;
-        canStartRegex = true;
-        continue;
-      }
-      if (ch === ')') {
-        if (parenDepth > 0) parenDepth--;
-        canStartRegex = false;
-        continue;
-      }
-      if (ch === '[') {
-        bracketDepth++;
-        if (depth === 1 && parenDepth === 0 && bracketDepth === 1) {
-          expectingKey = false;
-        }
-        canStartRegex = true;
-        continue;
-      }
-      if (ch === ']') {
-        if (bracketDepth > 0) bracketDepth--;
-        canStartRegex = false;
-        continue;
-      }
-      if (depth !== 1 || parenDepth !== 0 || bracketDepth !== 0) {
-        if (/[a-zA-Z_$]/.test(ch)) {
-          let end = j + 1;
-          while (end < content.length && /[a-zA-Z0-9_$]/.test(content[end])) end++;
-          canStartRegex = REGEX_PREFIX_KEYWORDS.has(content.slice(j, end));
-          j = end - 1;
-        } else if (',;:?=!&|~^+-*%<>'.includes(ch)) {
-          canStartRegex = true;
-        } else if (!/\s/.test(ch)) {
-          canStartRegex = false;
-        }
-        continue;
-      }
-      if (ch === ',') {
-        expectingKey = true;
-        canStartRegex = true;
-        continue;
-      }
-      if (ch === ':') {
-        expectingKey = false;
-        canStartRegex = true;
-        continue;
-      }
-      if (expectingKey && /[a-zA-Z_$]/.test(ch)) {
-        let identEnd = j + 1;
-        while (identEnd < content.length && /[a-zA-Z0-9_$]/.test(content[identEnd])) {
-          identEnd++;
-        }
-        const key = content.slice(j, identEnd);
-        const p = skipWhitespaceAndComments(content, identEnd);
-        const nextCh = content[p];
-        if (nextCh === ':') {
-          callKeys.push(key);
-          expectingKey = false;
-          canStartRegex = true;
-          j = p;
-        } else if (nextCh === ',' || nextCh === '}') {
-          if (!NON_KEY_SHORTHAND_IDENTIFIERS.has(key)) {
-            callKeys.push(key);
-          }
-          expectingKey = false;
-          canStartRegex = false;
-          j = identEnd - 1;
-        } else {
-          expectingKey = false;
-          canStartRegex = REGEX_PREFIX_KEYWORDS.has(key);
-          j = identEnd - 1;
-        }
-        continue;
-      }
-      if (/[a-zA-Z_$]/.test(ch)) {
-        let identEnd = j + 1;
-        while (identEnd < content.length && /[a-zA-Z0-9_$]/.test(content[identEnd])) {
-          identEnd++;
-        }
-        canStartRegex = REGEX_PREFIX_KEYWORDS.has(content.slice(j, identEnd));
-        j = identEnd - 1;
-        continue;
-      }
-      if (!/\s/.test(ch)) {
-        if (expectingKey) expectingKey = false;
-        canStartRegex = '?:=!&|~^+-*%<>.'.includes(ch);
+  const collectCalls = (
+    pattern: RegExp,
+    getSpec: (fnName: string | undefined) => JsonResponseHelperSpec,
+  ) => {
+    let match: RegExpExecArray | null;
+    while ((match = pattern.exec(content)) !== null) {
+      const matchPos = match.index;
+      const startIdx = matchPos + match[0].length;
+      const spec = getSpec(match[1]);
+      const objStart = findArgObjectStart(content, startIdx, spec.bodyArgIndex);
+      if (objStart === -1) continue;
+      const callKeys: string[] = [];
+      const closingBracePos = extractObjectLiteralKeys(content, objStart, callKeys);
+      if (callKeys.length === 0) continue;
+      const status = detectStatusCode(content, matchPos, closingBracePos, spec.statusArgIndex);
+      if (status !== undefined && status >= 400) {
+        errKeys.push(...callKeys);
+      } else {
+        successKeys.push(...callKeys);
       }
     }
-    if (callKeys.length === 0) continue;
-    const status = detectStatusCode(content, matchPos, closingBracePos);
-    if (status !== undefined && status >= 400) {
-      errKeys.push(...callKeys);
-    } else {
-      successKeys.push(...callKeys);
-    }
+  };
+
+  collectCalls(/\.json\s*\(/g, () => ({ bodyArgIndex: 0 }));
+
+  if (jsonHelpers && jsonHelpers.size > 0) {
+    const alternation = [...jsonHelpers.keys()].map(escapeShapeRegex).join('|');
+    const helperPattern = new RegExp(`(?<![.\\p{L}\\p{N}_$])(${alternation})\\s*\\(`, 'gu');
+    collectCalls(helperPattern, (name) => jsonHelpers.get(name!) ?? { bodyArgIndex: 0 });
   }
+
   return buildShapeResult(successKeys, errKeys);
 }
 

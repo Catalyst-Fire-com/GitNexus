@@ -1399,7 +1399,7 @@ const EXPRESS_ROUTE_METHODS = new Set([
  * Returns `true` if found within `maxDepth` levels of nesting — keeps the check
  * lightweight so it doesn't slow down parse-worker on large function bodies.
  */
-const checkForFetchCall = (node: SyntaxNode, depth = 0, maxDepth = 5): boolean => {
+const checkForFetchCall = (node: SyntaxNode, depth = 0, maxDepth = 10): boolean => {
   if (depth > maxDepth) return false;
   if (node.type === 'call_expression') {
     const fn = node.childForFieldName('function');

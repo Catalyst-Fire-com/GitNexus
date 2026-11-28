@@ -19,8 +19,10 @@ import { nextjsFileToRouteURL, normalizeFetchURL } from '../route-extractors/nex
 import { expoFileToRouteURL } from '../route-extractors/expo.js';
 import { phpFileToRouteURL } from '../route-extractors/php.js';
 import {
+  extractJsonResponseHelpers,
   extractResponseShapes,
   extractPHPResponseShapes,
+  type JsonResponseHelperSpec,
 } from '../route-extractors/response-shapes.js';
 import {
   extractMiddlewareChain,
@@ -39,6 +41,7 @@ import {
 import { generateId } from '../../../lib/utils.js';
 import { readFileContents } from '../filesystem-walker.js';
 import { isDev } from '../utils/env.js';
+import { isTestFilePath } from '../utils/test-file-path.js';
 
 import { logger } from '../../logger.js';
 const EXPO_NAV_PATTERNS = [
@@ -797,6 +800,7 @@ export const routesPhase: PipelinePhase<RoutesOutput> = {
     };
 
     for (const p of allPaths) {
+      if (isTestFilePath(p)) continue;
       if (expoAppPaths.has(p)) {
         const expoURL = expoFileToRouteURL(p);
         if (expoURL && preSeed(expoURL, { filePath: p, source: 'expo-filesystem-route' })) {
@@ -833,7 +837,7 @@ export const routesPhase: PipelinePhase<RoutesOutput> = {
       }
     };
     for (const route of allExtractedRoutes) {
-      if (!route.routePath) continue;
+      if (!route.routePath || isTestFilePath(route.filePath)) continue;
       const routeUrl = normalizeExtractedRoutePath(route.routePath, route.prefix);
       addRoute(
         routeUrl,
@@ -853,6 +857,7 @@ export const routesPhase: PipelinePhase<RoutesOutput> = {
     // idiom, which no single file can reconcile. Framework routes are untouched;
     // their verb-less form is a declaration, not a weaker observation.
     for (const dr of reconcileDispatchGuardRoutes(allDecoratorRoutes)) {
+      if (isTestFilePath(dr.filePath)) continue;
       const url = normalizeExtractedRoutePath(dr.routePath, dr.prefix ?? null);
       const method = normalizeRouteMethod(dr.httpMethod);
       const routeKey = routeNodeKey(method, url);
@@ -909,10 +914,20 @@ export const routesPhase: PipelinePhase<RoutesOutput> = {
         }
       }
 
+      const jsonHelpersByFile = new Map<string, ReadonlyMap<string, JsonResponseHelperSpec>>();
+
       for (const { routeKey, entry, handlerSymbol, handlerPath } of routes) {
         const { source: routeSource, method: routeMethod, url } = entry;
         const content = handlerContents.get(handlerPath);
         const handlerSymbolId = handlerSymbol?.id;
+        let jsonHelpers: ReadonlyMap<string, JsonResponseHelperSpec> | undefined;
+        if (content && !handlerPath.endsWith('.php')) {
+          jsonHelpers = jsonHelpersByFile.get(handlerPath);
+          if (jsonHelpers === undefined) {
+            jsonHelpers = extractJsonResponseHelpers(content);
+            jsonHelpersByFile.set(handlerPath, jsonHelpers);
+          }
+        }
 
         const sameFileHandler =
           handlerSymbol && handlerSymbol.node.properties.filePath === handlerPath
@@ -949,7 +964,7 @@ export const routesPhase: PipelinePhase<RoutesOutput> = {
         const { responseKeys, errorKeys } = analysisContent
           ? handlerPath.endsWith('.php')
             ? extractPHPResponseShapes(analysisContent)
-            : extractResponseShapes(analysisContent)
+            : extractResponseShapes(analysisContent, jsonHelpers)
           : { responseKeys: undefined, errorKeys: undefined };
 
         const mwResult = analysisContent ? extractMiddlewareChain(analysisContent) : undefined;
@@ -1133,12 +1148,57 @@ export const routesPhase: PipelinePhase<RoutesOutput> = {
         // characters too — ASCII `\w` would let `caféget('/x')` match `get`
         // (#1852 review F10).
         const alternation = [...wrapperNames].map(escapeRegex).join('|');
-        const wrapperCallRegex = new RegExp(
-          `(?<![.\\p{L}\\p{N}_$])(?:${alternation})\\s*\\(\\s*['"\`](/[^'"\`\\s)]+)['"\`]`,
-          'gu',
-        );
+        const wrapperNameRegex = new RegExp(`(?<![.\\p{L}\\p{N}_$])(?:${alternation})`, 'gu');
+        const skipBalancedTypeArgs = (content: string, openAngleIdx: number): number => {
+          const limit = Math.min(content.length, openAngleIdx + 500);
+          let angleDepth = 0;
+          let parenDepth = 0;
+          let braceDepth = 0;
+          let bracketDepth = 0;
+          let inString: string | null = null;
+          for (let i = openAngleIdx; i < limit; i++) {
+            const ch = content[i];
+            if (inString) {
+              if (ch === '\\') {
+                i++;
+                continue;
+              }
+              if (ch === inString) inString = null;
+              continue;
+            }
+            if (ch === '"' || ch === "'" || ch === '`') {
+              inString = ch;
+              continue;
+            }
+            if (ch === '/' && content[i + 1] === '/') {
+              while (i < limit && content[i] !== '\n') i++;
+              continue;
+            }
+            if (ch === '/' && content[i + 1] === '*') {
+              const end = content.indexOf('*/', i + 2);
+              if (end === -1 || end >= limit) return -1;
+              i = end + 1;
+              continue;
+            }
+            if (ch === '{') braceDepth++;
+            else if (ch === '}' && braceDepth > 0) braceDepth--;
+            else if (ch === '(') parenDepth++;
+            else if (ch === ')' && parenDepth > 0) parenDepth--;
+            else if (ch === '[') bracketDepth++;
+            else if (ch === ']' && bracketDepth > 0) bracketDepth--;
+            else if (parenDepth === 0 && braceDepth === 0 && bracketDepth === 0) {
+              if (ch === ';') return -1;
+              if (ch === '<') angleDepth++;
+              else if (ch === '>' && content[i - 1] !== '=') {
+                angleDepth--;
+                if (angleDepth === 0) return i;
+              }
+            }
+          }
+          return -1;
+        };
         const scanContent = (filePath: string, content: string): void => {
-          wrapperCallRegex.lastIndex = 0;
+          wrapperNameRegex.lastIndex = 0;
           // 1-based line number via a running newline counter: matches arrive in
           // ascending index, so accumulate newlines incrementally instead of
           // re-allocating `content.substring(0, match.index).split('\n')` on
@@ -1146,13 +1206,23 @@ export const routesPhase: PipelinePhase<RoutesOutput> = {
           let line = 1;
           let scanned = 0;
           let match;
-          while ((match = wrapperCallRegex.exec(content)) !== null) {
+          while ((match = wrapperNameRegex.exec(content)) !== null) {
+            let p = skipJsSpacesAndComments(content, match.index + match[0].length);
+            if (content[p] === '<') {
+              const closeAngle = skipBalancedTypeArgs(content, p);
+              if (closeAngle === -1) continue;
+              p = skipJsSpacesAndComments(content, closeAngle + 1);
+            }
+            if (content[p] !== '(') continue;
+            const argStart = skipJsSpacesAndComments(content, p + 1);
+            const urlMatch = /^(['"`])(\/[^'"`\s)]+)\1/.exec(content.slice(argStart));
+            if (!urlMatch) continue;
             for (; scanned < match.index; scanned++) {
               if (content.charCodeAt(scanned) === 10 /* '\n' */) line++;
             }
             allFetchCalls.push({
               filePath,
-              fetchURL: match[1],
+              fetchURL: urlMatch[2],
               lineNumber: line,
             });
           }
