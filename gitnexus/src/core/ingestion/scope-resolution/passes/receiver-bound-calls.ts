@@ -1145,6 +1145,19 @@ function emitReceiverBoundCallsInPass(
   // DefIds, and `pickOverload` keys member lookup by those DefIds. Preserving
   // every part makes dispatch independent of declaration order.
   const graphIdToClassDefs = new Map<string, SymbolDefinition[]>();
+  // Object-type aliases own receiver members, but they are not class-like and
+  // must never enter MRO or EXTENDS traversal. They are included only as
+  // IMPLEMENTS targets for receiver-dispatch fan-out.
+  const objectShapeDefIds = new Set<string>();
+  for (const parsed of parsedFiles) {
+    for (const scope of parsed.scopes) {
+      if (scope.kind !== 'Class') continue;
+      for (const def of scope.ownedDefs) {
+        if (def.type === 'TypeAlias') objectShapeDefIds.add(def.nodeId);
+      }
+    }
+  }
+  const graphIdToReceiverTypeDefs = new Map<string, SymbolDefinition[]>();
   // The same correspondence read the other way, so the dispatch walk can name a
   // heritage EDGE (which is keyed by graph ids) from the two DEFS it holds.
   const classGraphIdByDefId = new Map<string, string>();
@@ -1176,10 +1189,29 @@ function emitReceiverBoundCallsInPass(
         graphIdToClassDefs.set(graphId, defs);
       }
       defs.push(def);
+      let receiverDefs = graphIdToReceiverTypeDefs.get(graphId);
+      if (receiverDefs === undefined) {
+        receiverDefs = [];
+        graphIdToReceiverTypeDefs.set(graphId, receiverDefs);
+      }
+      receiverDefs.push(def);
       classGraphIdByDefId.set(def.nodeId, graphId);
       if (def.typeParameters !== undefined && def.typeParameters.length > 0) {
         languageCapturesTypeParameters = true;
       }
+    }
+  }
+  for (const parsed of parsedFiles) {
+    for (const def of parsed.localDefs) {
+      if (!objectShapeDefIds.has(def.nodeId)) continue;
+      const graphId = resolveDefGraphId(parsed.filePath, def, nodeLookup);
+      if (graphId === undefined) continue;
+      let defs = graphIdToReceiverTypeDefs.get(graphId);
+      if (defs === undefined) {
+        defs = [];
+        graphIdToReceiverTypeDefs.set(graphId, defs);
+      }
+      defs.push(def);
     }
   }
   // Direct subtypes of a type, keyed by the SUPERtype's def id.
@@ -1199,7 +1231,9 @@ function emitReceiverBoundCallsInPass(
   };
   for (const relType of ['IMPLEMENTS', 'EXTENDS'] as const) {
     for (const rel of graph.iterRelationshipsByType(relType)) {
-      const superDefs = graphIdToClassDefs.get(rel.targetId);
+      const superDefs = (
+        relType === 'IMPLEMENTS' ? graphIdToReceiverTypeDefs : graphIdToClassDefs
+      ).get(rel.targetId);
       const subDefs = graphIdToClassDefs.get(rel.sourceId);
       if (superDefs === undefined || subDefs === undefined) continue;
       for (const superDef of superDefs) {
@@ -1402,14 +1436,21 @@ function emitReceiverBoundCallsInPass(
   ): number => {
     // A provider may select an interface declaration from a concrete receiver.
     // Runtime fan-out follows that selected declaration's owner.
-    const concreteReceiver = ownerDef.type === 'Interface' ? undefined : ownerDef;
+    const concreteReceiver =
+      ownerDef.type === 'Interface' || objectShapeDefIds.has(ownerDef.nodeId)
+        ? undefined
+        : ownerDef;
     const selectedOwner =
       primaryMemberDef.ownerId === undefined
         ? undefined
         : scopes.defs.get(primaryMemberDef.ownerId);
-    if (concreteReceiver !== undefined && selectedOwner?.type === 'Interface')
+    if (
+      concreteReceiver !== undefined &&
+      (selectedOwner?.type === 'Interface' ||
+        (selectedOwner !== undefined && objectShapeDefIds.has(selectedOwner.nodeId)))
+    )
       ownerDef = selectedOwner;
-    if (ownerDef.type !== 'Interface') return 0;
+    if (ownerDef.type !== 'Interface' && !objectShapeDefIds.has(ownerDef.nodeId)) return 0;
     if (subtypesBySupertypeDefId.get(ownerDef.nodeId) === undefined) return 0;
     const receiverTypeArguments =
       receiverTypeSpelling === undefined
@@ -2998,11 +3039,20 @@ function emitReceiverBoundCallsInPass(
       // Also handles compound member-call rawNames (`city → addr.get_city()`)
       // where the rawName includes both `.` and `()` — Ruby's
       // member-call-return captures produce this shape.
+      const isCompoundTypeBinding =
+        typeRef !== undefined &&
+        (typeRef.rawName.includes('.') ||
+          typeRef.rawName.includes('(') ||
+          typeRef.rawName.startsWith('typeof '));
       const chainHead =
         typeRef !== undefined && typeRef.rawName.includes('.')
           ? (typeRef.rawName.split('.', 1)[0] ?? '')
           : undefined;
-      if (typeRef !== undefined && chainHead !== undefined && !namespaceTargets.has(chainHead)) {
+      if (
+        typeRef !== undefined &&
+        isCompoundTypeBinding &&
+        (chainHead === undefined || !namespaceTargets.has(chainHead))
+      ) {
         sourceBindingGrounded = true;
         // Try the plain dotted-field walk first — covers property /
         // collection-accessor shapes (`.Values`, Kotlin `.size`) and
@@ -3041,7 +3091,7 @@ function emitReceiverBoundCallsInPass(
       }
 
       // ── Case 4: simple typeBinding (`u: U`) ──────────────────────
-      if (typeRef !== undefined && !typeRef.rawName.includes('.')) {
+      if (typeRef !== undefined && !isCompoundTypeBinding) {
         sourceBindingGrounded = true;
         // An awaitable WRAPPER spelling (`Future<User>`, kept whole by the
         // language so the un-awaited value is not typed as its result) names

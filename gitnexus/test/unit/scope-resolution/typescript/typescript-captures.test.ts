@@ -19,6 +19,7 @@ import { getTsParser } from '../../../../src/core/ingestion/languages/typescript
 import { synthesizeTsLocalImports } from '../../../../src/core/ingestion/languages/typescript/local-loaders.js';
 import { isRegistrationHandle } from '../../../../src/core/ingestion/ts-js-hoc-utils.js';
 import { emitTsScopeCaptures } from '../../../../src/core/ingestion/languages/typescript/captures.js';
+import { interpretTsTypeBinding } from '../../../../src/core/ingestion/languages/typescript/interpret.js';
 
 function tagsFor(src: string): string[][] {
   const matches = emitTsScopeCaptures(src, 'test.ts');
@@ -979,4 +980,102 @@ it('shares registration facts across a same-source grammar fallback and clears t
   );
   synthesizeTsLocalImports(workerTree.rootNode, 'fallback.ts', []);
   expect(isRegistrationHandle(binding)).toBe(false);
+});
+
+describe('type aliases naming another type', () => {
+  it('records the target type on @declaration.field-type for bare aliases and member-preserving utilities', () => {
+    const fieldTypes = (src: string) =>
+      emitTsScopeCaptures(src, 'a.ts')
+        .filter((m) => m['@declaration.type_alias'] !== undefined)
+        .map((m) => [m['@declaration.name']?.text, m['@declaration.field-type']?.text]);
+    expect(
+      fieldTypes(`type Plain = View;
+type Families = Pick<View, 'a' | 'b'>;
+type Clean = Omit<View, 'c'>;
+type Frozen = Readonly<Pick<View, 'a'>>;
+type Obj = { a(): void };
+type Union = View | null;
+type Mapped = Record<string, View>;`),
+    ).toEqual([
+      ['Plain', 'View'],
+      ['Families', 'View'],
+      ['Clean', 'View'],
+      ['Frozen', 'View'],
+      ['Obj', undefined],
+      ['Union', undefined],
+      ['Mapped', undefined],
+    ]);
+  });
+});
+
+describe('explicit this parameter', () => {
+  it('types `this` in a free function from its `this:` parameter', () => {
+    const thisTypes = emitTsScopeCaptures(
+      `type Host = { records(): string };\nexport function f(this: Host, id: string) { return this.records(); }\nfunction g(id: string) { return id; }`,
+      'host.ts',
+    )
+      .filter((m) => m['@type-binding.this'] !== undefined)
+      .map((m) => m['@type-binding.type']?.text);
+    expect(thisTypes).toEqual(['Host']);
+  });
+});
+
+describe('DO stub & awaited .call<T> captures', () => {
+  it('captures interface property_signature type bindings', () => {
+    const bindings = emitTsScopeCaptures(
+      `interface Env { VAULT: DurableObjectNamespace<Vault>; CHAT: DurableObjectNamespace<import("./chat").ChatAgent>; }`,
+      'env.ts',
+    )
+      .filter((m) => m['@type-binding.annotation'] !== undefined)
+      .map((m) => ({
+        name: m['@type-binding.name']?.text,
+        type: m['@type-binding.type']?.text,
+      }));
+    expect(bindings).toEqual([
+      { name: 'VAULT', type: 'DurableObjectNamespace<Vault>' },
+      { name: 'CHAT', type: 'DurableObjectNamespace<import("./chat").ChatAgent>' },
+    ]);
+  });
+
+  it('captures awaited generic .call<T> on free and member callables', () => {
+    const matches = emitTsScopeCaptures(
+      `async function run() {
+  await helper.call<Vault, [string], Promise<void>>(host, "a");
+  await ns.helper.call<Vault, [string], Promise<void>>(host, "b");
+}`,
+      'call.ts',
+    );
+    const free = matches.find(
+      (m) => m['@reference.call.free'] !== undefined && m['@reference.name']?.text === 'helper',
+    );
+    const member = matches.find(
+      (m) =>
+        m['@reference.call.member'] !== undefined &&
+        m['@reference.receiver']?.text === 'ns' &&
+        m['@reference.name']?.text === 'helper',
+    );
+    expect(free).toBeDefined();
+    expect(member).toBeDefined();
+  });
+
+  it('unwraps DurableObjectStub<T>, Pick<DurableObjectStub<T>, ...>, lookup_type, and ReturnType<...>', () => {
+    const src = `
+function a(s: DurableObjectStub<Vault>) {}
+function b(s: Pick<DurableObjectStub<Vault>, "explore">) {}
+function c(s: ToolContext["stub"]) {}
+type L = ReturnType<Env["LEDGER"]["get"]>;
+function d(s: ReturnType<typeof env.VAULT.get>) {}
+`;
+    const matches = emitTsScopeCaptures(src, 'interp.ts');
+    const interpreted = matches
+      .map((m) => interpretTsTypeBinding(m))
+      .filter((x): x is NonNullable<typeof x> => x !== null)
+      .map((x) => [x.boundName, x.rawTypeName]);
+    expect(interpreted).toContainEqual(['s', 'Vault']);
+    expect(interpreted).toContainEqual(['s', 'ToolContext.stub']);
+    expect(interpreted).toContainEqual(['s', 'env.VAULT.get()']);
+
+    const alias = matches.find((m) => m['@declaration.type_alias'] !== undefined);
+    expect(alias?.['@declaration.field-type']?.text).toBe('Env.LEDGER.get()');
+  });
 });

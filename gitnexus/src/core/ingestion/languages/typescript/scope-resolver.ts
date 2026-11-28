@@ -45,6 +45,7 @@ import {
   typescriptModuleExports,
 } from './module-exports.js';
 import { isCommonJsExportAssignment } from './cjs-export-receiver.js';
+import { detectTypeScriptReceiverImplementations } from './receiver-implementations.js';
 import { loadTsconfigIndex, type TsconfigIndex } from './tsconfig.js';
 import {
   loadNodeWorkspacePackages,
@@ -188,6 +189,7 @@ const typescriptScopeResolver: ScopeResolver = {
   isSuperReceiver: (text) => /^super(\s*\(|\s*\.|\s*\[|\s*$)/.test(text.trim()),
 
   isModuleExportAssignment: isCommonJsExportAssignment,
+  detectInterfaceImplementations: detectTypeScriptReceiverImplementations,
 
   // TypeScript is statically typed — field-fallback heuristic off
   // (the type-binding layer produces precise owner types). Return-

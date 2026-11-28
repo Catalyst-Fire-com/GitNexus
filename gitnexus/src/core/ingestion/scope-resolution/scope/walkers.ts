@@ -1057,6 +1057,17 @@ export function findClassBindingInScope(
   );
   const local = claim.bindings.find((binding) => isClassLike(binding.def.type))?.def;
   if (local !== undefined) return local;
+  if (claim.status !== 'absent' && !claim.bindings.some((b) => b.def.type === 'TypeAlias')) {
+    return undefined;
+  }
+  const aliased = followTypeAlias(
+    startScope,
+    receiverName,
+    scopes,
+    (target, at) => findClassBindingInScope(at, target, scopes, stripDecoration, lookup),
+    lookup,
+  );
+  if (aliased !== undefined) return aliased;
   if (claim.status !== 'absent') return undefined;
   const rootName = receiverName.split(/[.:]/, 1)[0]!;
   if (rootName !== receiverName) {
@@ -2075,8 +2086,60 @@ export function findShapeBindingInScope(
   startScope: ScopeId,
   receiverName: string,
   scopes: ScopeResolutionIndexes,
+  lookup?: ClassBindingLookup,
 ): SymbolDefinition | undefined {
-  return walkScopeChain(startScope, receiverName, scopes, (def) => isShapeLike(def.type));
+  const shape = walkScopeChain(startScope, receiverName, scopes, (def) => isShapeLike(def.type), {
+    purpose: 'type',
+    ...lookup,
+  });
+  // An alias that NAMES another type has no members of its own; its target does.
+  if (shape !== undefined && !(shape.type === 'TypeAlias' && shape.declaredType !== undefined))
+    return shape;
+  return (
+    followTypeAlias(
+      startScope,
+      receiverName,
+      scopes,
+      (target, at) => findShapeBindingInScope(at, target, scopes, lookup),
+      lookup,
+    ) ?? shape
+  );
+}
+
+/** Aliases being followed, so `type A = B; type B = A` terminates. */
+const followingAliases = new Set<string>();
+
+/**
+ * Resolve a name through a type alias that NAMES another type (`type Plain =
+ * View`, `type Families = Pick<View, ...>` — the target is recorded as the
+ * alias's `declaredType` by the language's captures). Returns what `resolve`
+ * finds for the target, or undefined when the name is no such alias.
+ *
+ * The target is resolved in the ALIAS'S file, not the caller's: a file that
+ * imports `Families` rarely imports the class it is written over.
+ */
+function followTypeAlias(
+  startScope: ScopeId,
+  name: string,
+  scopes: ScopeResolutionIndexes,
+  resolve: (target: string, at: ScopeId) => SymbolDefinition | undefined,
+  lookup?: ClassBindingLookup,
+): SymbolDefinition | undefined {
+  const alias = walkScopeChain(
+    startScope,
+    name,
+    scopes,
+    (def) => def.type === 'TypeAlias' && def.declaredType !== undefined,
+    { purpose: 'type', ...lookup },
+  );
+  const target = alias?.declaredType;
+  if (target === undefined || target === name || followingAliases.has(name)) return undefined;
+  followingAliases.add(name);
+  try {
+    return resolve(target, scopes.moduleScopes.get(alias!.filePath) ?? startScope);
+  } finally {
+    followingAliases.delete(name);
+  }
 }
 
 /**

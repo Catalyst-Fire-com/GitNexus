@@ -1,0 +1,187 @@
+/**
+ * Integration tests for TypeScript Durable Object RPC (`stub.*`),
+ * `.call(this, ...)` / `.apply(this, ...)` shims, and barrel namespace calls.
+ */
+import { describe, it, expect, beforeAll, afterAll } from 'vitest';
+import path from 'path';
+import fs from 'node:fs';
+import os from 'node:os';
+import {
+  getRelationships,
+  runPipelineFromRepo,
+  writeFixtureRepo,
+  type PipelineResult,
+} from './helpers.js';
+
+describe('TypeScript DO stub RPC, .call(this) shims, and barrel namespaces', () => {
+  let result: PipelineResult;
+  let repoDir: string | undefined;
+
+  beforeAll(async () => {
+    repoDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gn-ts-do-call-'));
+    writeFixtureRepo(repoDir, {
+      'package.json': '{ "name": "do-rpc-test", "private": true }\n',
+      'tsconfig.json':
+        '{ "compilerOptions": { "target": "ES2022", "module": "ESNext", "moduleResolution": "Bundler" } }\n',
+      'src/env.ts': `import type { Vault } from "./vault";
+export interface Env {
+  VAULT: DurableObjectNamespace<Vault>;
+  CHAT: DurableObjectNamespace<import("./chat").ChatAgent>;
+  LEDGER: DurableObjectNamespace<import("./ledger").SyncLedger>;
+}
+`,
+      'src/chat.ts': `export class ChatAgent {
+  roomPost(msg: string) { return msg; }
+}
+`,
+      'src/ledger.ts': `export class SyncLedger {
+  forget(keys: string[]) { return keys.length; }
+}
+`,
+      'src/ledger-binding.ts': `import type { Env } from "./env";
+export type LedgerStub = ReturnType<Env["LEDGER"]["get"]>;
+export function ledgerOf(env: { LEDGER?: Env["LEDGER"] }, id: string): LedgerStub | null {
+  const ns = env.LEDGER;
+  return ns ? ns.get(id) : null;
+}
+`,
+      'src/vault-methods.ts': `import type { Vault } from "./vault";
+export function stopPull(this: Vault, why: string) { return why; }
+export async function asyncSync(this: Vault, count: number): Promise<number> { return count; }
+`,
+      'src/tree-impl.ts': `export type TreeHost = { home(): string };
+export function checkLine(this: TreeHost, line: string) { return this.home() + line; }
+export async function checkLineAsync(this: TreeHost, line: string): Promise<string> { return line; }
+`,
+      'src/tree-named.ts': `import type { TreeHost } from "./tree-impl";
+export function namedCheck(this: TreeHost) { return this.home(); }
+`,
+      'src/tree-answers.ts': `export * from "./tree-impl";
+export { namedCheck } from "./tree-named";
+`,
+      'src/vault.ts': `import * as vm from "./vault-methods";
+import * as ta from "./tree-answers";
+import type { TreeHost } from "./tree-impl";
+import type { Env } from "./env";
+
+function localHelper(this: Vault, flag: boolean) { return flag; }
+function appliedHelper(this: Vault, a: number, b: number) { return a + b; }
+
+export class Vault {
+  env!: Env;
+  get asTreeHost() { return this as unknown as TreeHost; }
+  home() { return "home"; }
+  datesAfterChecks() { return { ok: true }; }
+  returnFacts() { return { ok: true }; }
+  emailFacts() { return { ok: true }; }
+  findingSetAside(arg: string) { return arg; }
+  explore() { return "explored"; }
+  noteSubscriber(id: number) { return id; }
+  stopPull(why: string) { return vm.stopPull.call(this, why); }
+  async runShim() {
+    localHelper.call(this, true);
+    appliedHelper.apply(this, [1, 2]);
+    await vm.asyncSync.call<Vault, [number], Promise<number>>(this, 3);
+    ta.checkLine.call(this.asTreeHost, "L1");
+    await ta.checkLineAsync.call<TreeHost, [string], Promise<string>>(this.asTreeHost, "L2");
+    ta.namedCheck.call(this.asTreeHost);
+  }
+}
+`,
+      'src/family-view.ts': `import type { Env } from "./env";
+export function vaultOf<T = ReturnType<Env["VAULT"]["get"]>>(env: Pick<Env, "VAULT">, id: string): T {
+  return env.VAULT.get(id) as T;
+}
+export const ownerVault = (env: Env, id: string) => env.VAULT.get(id);
+`,
+      'src/context.ts': `import type { Vault } from "./vault";
+export interface ToolContext {
+  stub: DurableObjectStub<Vault>;
+}
+export function exploreTool(stub: Pick<DurableObjectStub<Vault>, "explore">) {
+  return stub.explore();
+}
+export function lookupTool(stub: ToolContext["stub"]) {
+  return stub.datesAfterChecks();
+}
+`,
+      'src/mcp.ts': `import type { Env } from "./env";
+export function createMcp(env: Env, id: string) {
+  const fresh = () => env.VAULT.get(id) as ReturnType<typeof env.VAULT.get>;
+  let live = fresh();
+  const stub = new Proxy({} as typeof live, {});
+  return stub.noteSubscriber(42);
+}
+`,
+      'src/worker.ts': `import type { Env } from "./env";
+import { vaultOf, ownerVault } from "./family-view";
+import { ledgerOf } from "./ledger-binding";
+
+const userVault = (env: Env, id: string) => env.VAULT.get(id);
+
+export class Workflow {
+  env!: Env;
+  async step(doId: string) {
+    await this.env.VAULT.get(doId).datesAfterChecks();
+    await this.env.CHAT.get(doId).roomPost("hi");
+    const l = ledgerOf(this.env, doId);
+    await l?.forget(["k"]);
+  }
+}
+
+export function handleWorker(env: Env, id: string) {
+  const direct = env.VAULT.get(id);
+  direct.stopPull("done");
+  userVault(env, id).returnFacts();
+  const ov = ownerVault(env, id);
+  ov.emailFacts();
+  vaultOf(env, id).findingSetAside("rule1");
+}
+`,
+    });
+    result = await runPipelineFromRepo(repoDir, () => {});
+  }, 120_000);
+
+  afterAll(() => {
+    if (repoDir !== undefined) {
+      fs.rmSync(repoDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+    }
+  });
+
+  const hasCall = (source: string, target: string, targetFileSubstr?: string) =>
+    getRelationships(result, 'CALLS').some(
+      (e) =>
+        e.source === source &&
+        e.target === target &&
+        (targetFileSubstr === undefined || e.targetFilePath.includes(targetFileSubstr)),
+    );
+
+  it('resolves .call(this), .apply(this), await .call<...>(this), and barrel namespace .call(this.asTreeHost)', () => {
+    expect(hasCall('stopPull', 'stopPull', 'vault-methods.ts')).toBe(true);
+    expect(hasCall('runShim', 'localHelper', 'vault.ts')).toBe(true);
+    expect(hasCall('runShim', 'appliedHelper', 'vault.ts')).toBe(true);
+    expect(hasCall('runShim', 'asyncSync', 'vault-methods.ts')).toBe(true);
+    expect(hasCall('runShim', 'checkLine', 'tree-impl.ts')).toBe(true);
+    expect(hasCall('runShim', 'checkLineAsync', 'tree-impl.ts')).toBe(true);
+    expect(hasCall('runShim', 'namedCheck', 'tree-named.ts')).toBe(true);
+  });
+
+  it('resolves direct DO stub RPC calls (env.VAULT.get, this.env.VAULT.get, inline import() ChatAgent, LedgerStub)', () => {
+    expect(hasCall('handleWorker', 'stopPull', 'vault.ts')).toBe(true);
+    expect(hasCall('step', 'datesAfterChecks', 'vault.ts')).toBe(true);
+    expect(hasCall('step', 'roomPost', 'chat.ts')).toBe(true);
+    expect(hasCall('step', 'forget', 'ledger.ts')).toBe(true);
+  });
+
+  it('resolves helper-returned DO stubs (userVault, cross-file ownerVault, generic-default vaultOf)', () => {
+    expect(hasCall('handleWorker', 'returnFacts', 'vault.ts')).toBe(true);
+    expect(hasCall('handleWorker', 'emailFacts', 'vault.ts')).toBe(true);
+    expect(hasCall('handleWorker', 'findingSetAside', 'vault.ts')).toBe(true);
+  });
+
+  it('resolves DurableObjectStub<T>, Pick<DurableObjectStub<T>, ...>, ToolContext["stub"], and new Proxy({} as typeof live)', () => {
+    expect(hasCall('exploreTool', 'explore', 'vault.ts')).toBe(true);
+    expect(hasCall('lookupTool', 'datesAfterChecks', 'vault.ts')).toBe(true);
+    expect(hasCall('createMcp', 'noteSubscriber', 'vault.ts')).toBe(true);
+  });
+});

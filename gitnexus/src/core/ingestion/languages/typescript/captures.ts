@@ -250,6 +250,19 @@ function classifyMemberAccess(
 ): boolean {
   let operand = nodes['@reference.read.member'];
   if (!operand) return true;
+  // Member expressions inside type positions (`DurableObjectNamespace<import('./x').Foo>`,
+  // `ReturnType<typeof env.VAULT.get>`) are type references, not runtime property reads.
+  let cursor: SyntaxNode | null = operand.parent;
+  while (cursor !== null) {
+    if (
+      cursor.type === 'type_arguments' ||
+      cursor.type === 'type_annotation' ||
+      cursor.type === 'type_query'
+    ) {
+      return false;
+    }
+    cursor = cursor.parent;
+  }
   let parent = operand.parent;
   while (parent?.type === 'parenthesized_expression') {
     operand = parent;
@@ -435,11 +448,95 @@ function findSelfOrAncestorOfTypes(
   return null;
 }
 
+/** Utility types that keep the members of their FIRST type argument (a subset
+ *  or a modifier of them), so a call through the alias is a call on that type. */
+const MEMBER_PRESERVING_UTILITIES = new Set([
+  'Pick',
+  'Omit',
+  'Partial',
+  'Readonly',
+  'Required',
+  'DurableObjectStub',
+]);
+
+/** Convert `Base["prop"]["method"]` to `"Base.prop.method"`, or null. */
+function lookupTypeToPath(node: SyntaxNode): string | null {
+  const parts: string[] = [];
+  let cur: SyntaxNode | null = node;
+  while (cur !== null && cur.type === 'lookup_type') {
+    const idxNode = cur.namedChild(1);
+    const baseNode = cur.namedChild(0);
+    if (idxNode === null || baseNode === null) return null;
+    const rawProp = idxNode.text.trim();
+    const unquoted =
+      (rawProp.startsWith('"') && rawProp.endsWith('"')) ||
+      (rawProp.startsWith("'") && rawProp.endsWith("'"))
+        ? rawProp.slice(1, -1)
+        : null;
+    if (unquoted === null || !/^[A-Za-z_$][\w$]*$/.test(unquoted)) return null;
+    parts.unshift(unquoted);
+    cur = baseNode;
+  }
+  if (cur === null) return null;
+  if (cur.type === 'type_identifier' || cur.type === 'identifier') {
+    parts.unshift(cur.text);
+    return parts.join('.');
+  }
+  return null;
+}
+
+/** Resolve `ReturnType<typeof expr>` or `ReturnType<Base["prop"]["get"]>` to `"expr()"` / `"Base.prop.get()"`. */
+function tsReturnTypeAliasTarget(value: SyntaxNode): string | null {
+  const args =
+    value.childForFieldName('type_arguments') ??
+    value.namedChildren.find((c) => c.type === 'type_arguments') ??
+    null;
+  const first = args?.namedChildren[0];
+  if (first === undefined) return null;
+  if (first.type === 'type_query') {
+    const expr = first.firstNamedChild;
+    if (expr !== null && /^[A-Za-z_$][\w$.]*$/.test(expr.text)) return `${expr.text}()`;
+    return null;
+  }
+  if (first.type === 'lookup_type') {
+    const path = lookupTypeToPath(first);
+    return path !== null ? `${path}()` : null;
+  }
+  return null;
+}
+
+/** The type an alias's value names, when it names exactly one: a bare
+ *  `type_identifier`, the first argument of a member-preserving utility
+ *  (including `DurableObjectStub<T>`), a `lookup_type`, or `ReturnType<...>`. */
+function tsAliasTarget(value: SyntaxNode | null): { node: SyntaxNode; text: string } | undefined {
+  if (value === null) return undefined;
+  if (value.type === 'type_identifier') return { node: value, text: value.text };
+  if (value.type === 'lookup_type') {
+    const path = lookupTypeToPath(value);
+    return path !== null ? { node: value, text: path } : undefined;
+  }
+  if (value.type !== 'generic_type') return undefined;
+  const name = value.childForFieldName('name');
+  if (name === null) return undefined;
+  if (name.text === 'ReturnType') {
+    const ret = tsReturnTypeAliasTarget(value);
+    return ret !== null ? { node: value, text: ret } : undefined;
+  }
+  if (!MEMBER_PRESERVING_UTILITIES.has(name.text)) return undefined;
+  const args =
+    value.childForFieldName('type_arguments') ??
+    value.namedChildren.find((c) => c.type === 'type_arguments') ??
+    null;
+  const first = args?.namedChildren[0];
+  return first !== undefined ? tsAliasTarget(first) : undefined;
+}
+
 export function emitTsScopeCaptures(
   sourceText: string,
   filePath: string,
   cachedTree?: unknown,
   sourceMeta?: { scriptLanguage?: string },
+  onParsedTree?: (root: SyntaxNode) => void,
 ): readonly CaptureMatch[] {
   const grammarPath = sourceMeta?.scriptLanguage === 'tsx' ? `${filePath}.tsx` : filePath;
   // Reuse a pre-parsed Tree when the caller passes one via `cachedTree`; a
@@ -468,6 +565,7 @@ export function emitTsScopeCaptures(
     recordCacheHit();
   }
 
+  onParsedTree?.(tree.rootNode);
   const out: CaptureMatch[] = [];
   const rawMatches = getTsScopeQuery(grammarPath).matches(tree.rootNode);
   // Export evidence, read once per file (see `ts-js-export-marker.ts`).
@@ -917,6 +1015,37 @@ export function emitTsScopeCaptures(
       );
     }
 
+    const typeAliasNode = groupedNodes['@declaration.type_alias'];
+    if (typeAliasNode !== undefined) {
+      const target = tsAliasTarget(typeAliasNode.childForFieldName('value'));
+      if (target !== undefined) {
+        grouped['@declaration.field-type'] = syntheticCapture(
+          '@declaration.field-type',
+          target.node,
+          target.text,
+        );
+      }
+    }
+    // Resolve `<T = DefaultType>(...): T` return annotations to `DefaultType`
+    // so callers omitting explicit type arguments still type the return value.
+    if (
+      grouped['@type-binding.return'] !== undefined &&
+      groupedNodes['@type-binding.type'] !== undefined
+    ) {
+      const retTypeNode = groupedNodes['@type-binding.type'];
+      if (retTypeNode.type === 'type_identifier') {
+        const fnNode = findFunctionNode(
+          tree.rootNode,
+          grouped['@type-binding.return'].range,
+          groupedNodes['@type-binding.return'],
+        );
+        const defaultNode = fnNode ? findTypeParamDefault(fnNode, retTypeNode.text) : null;
+        if (defaultNode !== null) {
+          grouped['@type-binding.type'] = nodeToCapture('@type-binding.type', defaultNode);
+        }
+      }
+    }
+
     // A receiver that is only a transparent wrapper around a bare name (`s!.run()`,
     // `(s).run()`) carries the wrapper in its text, so the text lookup finds no
     // binding named `s!`. The chain synthesizer mints nothing for a wrapper with no
@@ -964,6 +1093,7 @@ export function emitTsScopeCaptures(
   // compound-receiver resolver's Case 3b then walks that path when the
   // destructured local is used as a receiver (e.g. `address.save()`).
   synthesizeDestructuringBindings(tree.rootNode, out);
+  synthesizeTsExpressionTypeBindings(tree.rootNode, out);
   synthesizeForOfMapTupleBindings(tree.rootNode, out);
   synthesizeTsInheritanceReferences(tree.rootNode, out);
   const callableFlows = synthesizeCallableFlowCaptures(tree.rootNode, TS_CALLABLE_CAPTURE_OPTIONS);
@@ -1227,6 +1357,204 @@ function terminalTsTypeNameNode(node: SyntaxNode): SyntaxNode | null {
     }
     default:
       return null;
+  }
+}
+
+function findTypeParamDefault(fnNode: SyntaxNode, paramName: string): SyntaxNode | null {
+  const typeParams = fnNode.childForFieldName('type_parameters');
+  if (typeParams === null) return null;
+  for (const tp of typeParams.namedChildren) {
+    if (tp === null || tp.type !== 'type_parameter') continue;
+    const nameNode = tp.childForFieldName('name') ?? tp.namedChildren[0];
+    if (nameNode?.text !== paramName) continue;
+    const defChild = tp.namedChildren.find((c) => c !== null && c.type === 'default_type');
+    return defChild?.firstNamedChild ?? null;
+  }
+  return null;
+}
+
+/** Find the simple declared type name of parameter `paramName` in enclosing functions. */
+function findEnclosingParamTypeName(startNode: SyntaxNode, paramName: string): string | null {
+  let cur: SyntaxNode | null = startNode;
+  while (cur !== null) {
+    if (FUNCTION_NODE_TYPES.includes(cur.type as (typeof FUNCTION_NODE_TYPES)[number])) {
+      const params = cur.childForFieldName('parameters');
+      if (params !== null) {
+        for (const p of params.namedChildren) {
+          if (p === null || (p.type !== 'required_parameter' && p.type !== 'optional_parameter')) {
+            continue;
+          }
+          const pat = p.childForFieldName('pattern') ?? p.childForFieldName('name');
+          if (pat?.text !== paramName) continue;
+          const typeAnn = p.childForFieldName('type');
+          const inner = typeAnn?.firstNamedChild;
+          if (inner === undefined || inner === null) continue;
+          if (inner.type === 'type_identifier') return inner.text;
+          if (inner.type === 'generic_type') {
+            const target = tsAliasTarget(inner);
+            if (target !== undefined) return target.text;
+          }
+        }
+      }
+    }
+    cur = cur.parent;
+  }
+  return null;
+}
+
+/** Find the enclosing class/interface name for `this` substitution in arrow return inference. */
+function findEnclosingClassName(startNode: SyntaxNode): string | null {
+  let cur: SyntaxNode | null = startNode.parent;
+  while (cur !== null) {
+    if (cur.type === 'class_declaration' || cur.type === 'abstract_class_declaration') {
+      return cur.childForFieldName('name')?.text ?? null;
+    }
+    cur = cur.parent;
+  }
+  return null;
+}
+
+/** Rewrite `param.a.b` or `this.a.b` to `ParamType.a.b` / `ClassName.a.b` when known. */
+function substitutePathHeadType(path: string, startNode: SyntaxNode): string {
+  const dot = path.indexOf('.');
+  const head = dot === -1 ? path : path.slice(0, dot);
+  const tail = dot === -1 ? '' : path.slice(dot);
+  if (head === 'this') {
+    const cls = findEnclosingClassName(startNode);
+    return cls !== null ? `${cls}${tail}` : path;
+  }
+  const paramType = findEnclosingParamTypeName(startNode, head);
+  return paramType !== null ? `${paramType}${tail}` : path;
+}
+
+/**
+ * Synthesize type bindings for:
+ *  1. `const f = (env: Env) => env.NS.get(id)` (explicit return type, `as` assertion,
+ *     or expression-body call with parameter/`this` head substitution).
+ *  2. `const stub = new Proxy({} as typeof live, handler)` / `new Proxy(target, handler)`.
+ */
+function synthesizeTsExpressionTypeBindings(root: SyntaxNode, out: CaptureMatch[]): void {
+  const stack: SyntaxNode[] = [root];
+  for (;;) {
+    const node = stack.pop();
+    if (node === undefined) break;
+    for (const child of node.namedChildren) {
+      if (child !== null) stack.push(child);
+    }
+    if (node.type !== 'variable_declarator') continue;
+    const nameNode = node.childForFieldName('name');
+    const valueNode = node.childForFieldName('value');
+    if (nameNode === null || valueNode === null || nameNode.type !== 'identifier') continue;
+    const varName = nameNode.text;
+
+    // 1. `const stub = new Proxy({} as typeof live, ...)` / `new Proxy(target, ...)`
+    if (valueNode.type === 'new_expression') {
+      const ctor = valueNode.childForFieldName('constructor');
+      if (ctor?.text !== 'Proxy') continue;
+      const args = valueNode.childForFieldName('arguments');
+      const arg0 = args?.namedChildren.find((c) => c !== null && c.type !== 'comment');
+      if (arg0 === undefined) continue;
+      if (arg0.type === 'identifier') {
+        out.push({
+          '@type-binding.name': syntheticCapture('@type-binding.name', nameNode, varName),
+          '@type-binding.type': syntheticCapture('@type-binding.type', arg0, arg0.text),
+          '@type-binding.alias': syntheticCapture('@type-binding.alias', node, arg0.text),
+        });
+      } else if (arg0.type === 'as_expression') {
+        const targetType = arg0.namedChildren[1];
+        if (
+          targetType !== undefined &&
+          targetType !== null &&
+          (targetType.type === 'type_identifier' ||
+            targetType.type === 'generic_type' ||
+            targetType.type === 'type_query' ||
+            targetType.type === 'lookup_type')
+        ) {
+          out.push({
+            '@type-binding.name': syntheticCapture('@type-binding.name', nameNode, varName),
+            '@type-binding.type': syntheticCapture(
+              '@type-binding.type',
+              targetType,
+              targetType.text,
+            ),
+            '@type-binding.assertion': syntheticCapture(
+              '@type-binding.assertion',
+              node,
+              targetType.text,
+            ),
+          });
+        }
+      }
+      continue;
+    }
+
+    // 2. `const fn = (...) => ...` (arrow function variable binding)
+    if (valueNode.type !== 'arrow_function') continue;
+    // If explicitly annotated on the variable_declarator (`const f: Type = ...`), skip.
+    if (node.childForFieldName('type') !== null) continue;
+
+    // 2a. Explicit return type on arrow: `const f = (env: Env): Vault => ...`
+    const retAnn = valueNode.childForFieldName('return_type');
+    const retInner = retAnn?.firstNamedChild;
+    if (retInner !== undefined && retInner !== null) {
+      out.push({
+        '@type-binding.name': syntheticCapture('@type-binding.name', nameNode, varName),
+        '@type-binding.type': syntheticCapture('@type-binding.type', retInner, retInner.text),
+        '@type-binding.annotation': syntheticCapture(
+          '@type-binding.annotation',
+          node,
+          retInner.text,
+        ),
+      });
+      continue;
+    }
+
+    // 2b. Expression-body arrow: `() => (...) as ReturnType<typeof env.A.get>` or `() => env.A.get(...)`
+    let body: SyntaxNode | null = valueNode.childForFieldName('body');
+    while (
+      body !== null &&
+      (body.type === 'parenthesized_expression' ||
+        body.type === 'await_expression' ||
+        body.type === 'non_null_expression')
+    ) {
+      body = body.firstNamedChild;
+    }
+    if (body === null) continue;
+
+    if (body.type === 'as_expression') {
+      const targetType = body.namedChildren[1];
+      if (targetType !== undefined && targetType !== null) {
+        let typeText = targetType.text;
+        // Substitute enclosing parameter/this inside `ReturnType<typeof env.A.get>`
+        const rtMatch = typeText.match(/^ReturnType<\s*typeof\s+([A-Za-z_$][\w$.]*)\s*>$/);
+        if (rtMatch) {
+          const substituted = substitutePathHeadType(rtMatch[1]!, valueNode);
+          typeText = `ReturnType<typeof ${substituted}>`;
+        }
+        out.push({
+          '@type-binding.name': syntheticCapture('@type-binding.name', nameNode, varName),
+          '@type-binding.type': syntheticCapture('@type-binding.type', targetType, typeText),
+          '@type-binding.annotation': syntheticCapture('@type-binding.annotation', node, typeText),
+        });
+      }
+      continue;
+    }
+
+    if (body.type === 'call_expression') {
+      const callee = body.childForFieldName('function');
+      if (
+        callee !== null &&
+        (callee.type === 'identifier' || callee.type === 'member_expression')
+      ) {
+        const substituted = substitutePathHeadType(callee.text, valueNode);
+        const callText = `${substituted}()`;
+        out.push({
+          '@type-binding.name': syntheticCapture('@type-binding.name', nameNode, varName),
+          '@type-binding.type': syntheticCapture('@type-binding.type', callee, callText),
+          '@type-binding.alias': syntheticCapture('@type-binding.alias', node, callText),
+        });
+      }
+    }
   }
 }
 

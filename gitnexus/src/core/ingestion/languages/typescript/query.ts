@@ -743,6 +743,11 @@ ${['function_signature', 'method_signature', 'abstract_method_signature']
   type: (type_annotation
     (readonly_type) @type-binding.type)) @type-binding.parameter
 
+(required_parameter
+  pattern: (identifier) @type-binding.name
+  type: (type_annotation
+    (lookup_type) @type-binding.type)) @type-binding.parameter
+
 ;; Type bindings — parameter properties:
 ;;   \`constructor(public address: Address)\` — each parameter with an
 ;;   accessibility modifier is ALSO a class field. We emit a second
@@ -851,6 +856,16 @@ ${['function_signature', 'method_signature', 'abstract_method_signature']
   name: (identifier) @type-binding.name
   type: (type_annotation
     (readonly_type) @type-binding.type)) @type-binding.annotation
+
+(variable_declarator
+  name: (identifier) @type-binding.name
+  type: (type_annotation
+    (lookup_type) @type-binding.type)) @type-binding.annotation
+
+(variable_declarator
+  name: (identifier) @type-binding.name
+  type: (type_annotation
+    (type_query) @type-binding.type)) @type-binding.annotation
 
 ;; Type bindings — constructor-inferred: \`const u = new User()\`.
 ;; The variable_declarator's \`value\` field carries the new_expression; its
@@ -1009,6 +1024,18 @@ ${nullTernaryQuery('typescript')}
     (_)
     (generic_type) @type-binding.type)) @type-binding.assertion
 
+(variable_declarator
+  name: (identifier) @type-binding.name
+  value: (as_expression
+    (_)
+    (type_query) @type-binding.type)) @type-binding.assertion
+
+(variable_declarator
+  name: (identifier) @type-binding.name
+  value: (as_expression
+    (_)
+    (lookup_type) @type-binding.type)) @type-binding.assertion
+
 ;; Type bindings — non-null assertion: \`const u = find()!\`. Unwrap to the
 ;; underlying call's function identifier (matches the call-alias pattern).
 (variable_declarator
@@ -1082,6 +1109,78 @@ ${nullTernaryQuery('typescript')}
   name: (private_property_identifier) @type-binding.name
   type: (type_annotation
     [(type_identifier) (nested_type_identifier)] @type-binding.type)) @type-binding.annotation
+
+;; Type bindings — interface & object-type property annotations:
+;; \`interface Env { VAULT: DurableObjectNamespace<Vault>; }\`.
+(interface_body
+  (property_signature
+    name: (property_identifier) @type-binding.name
+    type: (type_annotation
+      (type_identifier) @type-binding.type)) @type-binding.annotation)
+
+(interface_body
+  (property_signature
+    name: (property_identifier) @type-binding.name
+    type: (type_annotation
+      (generic_type) @type-binding.type)) @type-binding.annotation)
+
+(interface_body
+  (property_signature
+    name: (property_identifier) @type-binding.name
+    type: (type_annotation
+      (predefined_type) @type-binding.type)) @type-binding.annotation)
+
+(interface_body
+  (property_signature
+    name: (property_identifier) @type-binding.name
+    type: (type_annotation
+      (union_type) @type-binding.type)) @type-binding.annotation)
+
+(interface_body
+  (property_signature
+    name: (property_identifier) @type-binding.name
+    type: (type_annotation
+      (array_type) @type-binding.type)) @type-binding.annotation)
+
+(interface_body
+  (property_signature
+    name: (property_identifier) @type-binding.name
+    type: (type_annotation
+      (readonly_type) @type-binding.type)) @type-binding.annotation)
+
+(interface_body
+  (property_signature
+    name: (property_identifier) @type-binding.name
+    type: (type_annotation
+      (lookup_type) @type-binding.type)) @type-binding.annotation)
+
+(type_alias_declaration
+  value: (object_type
+    (property_signature
+      name: (property_identifier) @type-binding.name
+      type: (type_annotation
+        (type_identifier) @type-binding.type)) @type-binding.annotation))
+
+(type_alias_declaration
+  value: (object_type
+    (property_signature
+      name: (property_identifier) @type-binding.name
+      type: (type_annotation
+        (generic_type) @type-binding.type)) @type-binding.annotation))
+
+(type_alias_declaration
+  value: (object_type
+    (property_signature
+      name: (property_identifier) @type-binding.name
+      type: (type_annotation
+        (union_type) @type-binding.type)) @type-binding.annotation))
+
+(type_alias_declaration
+  value: (object_type
+    (property_signature
+      name: (property_identifier) @type-binding.name
+      type: (type_annotation
+        (lookup_type) @type-binding.type)) @type-binding.annotation))
 
 ;; Type bindings — class field constructor-inferred: \`private p = new Outer()\`.
 ;; The annotation patterns above cover a field that DECLARES its type; a field
@@ -1279,6 +1378,45 @@ ${nullTernaryQuery('typescript')}
 (call_expression
   function: (await_expression
     (identifier) @reference.name)) @reference.call.free
+
+;; \`fn.call(thisArg, ...)\` / \`fn.apply(thisArg, args)\` invoke FN, not a method
+;; named \`call\`. Without this the generic member-call rule below captures
+;; \`call\` as @reference.name and \`fn\` as the receiver, so the real target gains
+;; no CALLS edge. \`bind\` is excluded on purpose: it produces a function value
+;; rather than invoking one.
+(call_expression
+  function: (member_expression
+    object: (identifier) @reference.name
+    property: (property_identifier) @_this_invoke)
+  (#any-of? @_this_invoke "call" "apply")) @reference.call.free
+
+;; Same, through a namespace or object: \`ns.fn.call(thisArg, ...)\`.
+(call_expression
+  function: (member_expression
+    object: (member_expression
+      object: (_) @reference.receiver
+      property: (property_identifier) @reference.name)
+    property: (property_identifier) @_this_invoke2)
+  (#any-of? @_this_invoke2 "call" "apply")) @reference.call.member
+
+;; Awaited generic \`.call\` / \`.apply\`: \`await fn.call<T>(thisArg, ...)\`
+;; re-associates \`await\` under \`call_expression.function\`.
+(call_expression
+  function: (await_expression
+    (member_expression
+      object: (identifier) @reference.name
+      property: (property_identifier) @_this_invoke3))
+  (#any-of? @_this_invoke3 "call" "apply")) @reference.call.free
+
+;; Awaited generic \`await ns.fn.call<T>(thisArg, ...)\`.
+(call_expression
+  function: (await_expression
+    (member_expression
+      object: (member_expression
+        object: (_) @reference.receiver
+        property: (property_identifier) @reference.name)
+      property: (property_identifier) @_this_invoke4))
+  (#any-of? @_this_invoke4 "call" "apply")) @reference.call.member
 
 ;; NOTE: Curried applications f(x)(y) are deliberately NOT anchored here. The
 ;; inner f(x) call is captured by the plain free-call pattern above; anchoring

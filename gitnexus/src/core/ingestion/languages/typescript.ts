@@ -14,6 +14,7 @@ import { literalMethodName } from './typescript/identifiers.js';
 import type { CaptureMatch, NodeLabel, ParsedFile } from 'gitnexus-shared';
 import { defineLanguage } from '../language-provider.js';
 import type { AstFrameworkPatternConfig, LanguageProvider } from '../language-provider.js';
+import { assertCloneable } from '../workers/clone-safety.js';
 import {
   typescriptClassConfig,
   javascriptClassConfig,
@@ -145,6 +146,10 @@ import { extractTrpcRoutes, shouldScanForTrpcRoutes } from '../route-extractors/
 import { extractConvexEndpointProperties } from './typescript/convex-endpoint-metadata.js';
 import { extractToolDefinitions } from './typescript/tool-definitions.js';
 import { typescriptRenameProvider } from './typescript/rename.js';
+import {
+  captureTypeScriptReceiverAssertions,
+  collectTypeScriptReceiverImplementationSideChannel,
+} from './typescript/receiver-implementations.js';
 
 const extractJsTsRoutes = (...args: Parameters<typeof extractDispatchGuardRoutes>) => [
   ...extractDispatchGuardRoutes(...args),
@@ -624,8 +629,17 @@ export const typescriptProvider = defineLanguage({
   // ./typescript/index.ts for the full per-hook rationale and the
   // canonical capture vocabulary in ./typescript/query.ts
   // (TYPESCRIPT_SCOPE_QUERY constant).
-  emitScopeCaptures: withCommonJsModuleKind(emitTsScopeCaptures),
-  collectCaptureSideChannel: collectCommonJsModuleKind,
+  emitScopeCaptures: withCommonJsModuleKind((sourceText, filePath, cachedTree, sourceMeta) =>
+    emitTsScopeCaptures(sourceText, filePath, cachedTree, sourceMeta, (root) =>
+      captureTypeScriptReceiverAssertions(filePath, root),
+    ),
+  ),
+  collectCaptureSideChannel: (filePath) => {
+    const commonJs = collectCommonJsModuleKind(filePath);
+    const receiverImpls = collectTypeScriptReceiverImplementationSideChannel(filePath);
+    if (receiverImpls === undefined) return commonJs;
+    return assertCloneable(commonJs ? { ...receiverImpls, commonJs: true } : receiverImpls);
+  },
   // CFG/PDG substrate (#2081 M1) — runs in the worker on a --pdg run.
   cfgVisitor: createTypeScriptCfgVisitor(),
   interpretImport: interpretTsImport,
