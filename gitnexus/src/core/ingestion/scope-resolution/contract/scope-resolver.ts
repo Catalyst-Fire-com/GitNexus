@@ -1021,6 +1021,16 @@ export interface ScopeResolver {
   readonly namespaceExportsIncludeImportedNames?: boolean;
 
   /**
+   * When true, a namespace's exported member may also be a name the target
+   * module explicitly re-exports (`export { X } from './y'`, `origin === 'reexport'`)
+   * or wildcard-re-exports (`export * from './y'`, `origin === 'wildcard'`),
+   * without treating private `import` bindings as exports. Local declarations win
+   * over explicit re-exports, which win over wildcard re-exports; ambiguous
+   * multi-target collisions within a tier are refused.
+   */
+  readonly namespaceExportsIncludeReexports?: boolean;
+
+  /**
    * When true, a qualified receiver is walked SEGMENT BY SEGMENT from its
    * verified namespace root instead of being split once at the last dot:
    * `hub.sub.Thing{}` (a namespace republished by a hub — `pub const sub =

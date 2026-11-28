@@ -147,6 +147,9 @@ const typescriptScopeResolver: ScopeResolver = {
   // re-exports bind to module-level declarations only (a class method sharing
   // a name with a top-level value must not win the callable preference).
   namedImportsBindTopLevelOnly: true,
+  // `import * as ta from './barrel'` resolves members exported via
+  // `export { ... } from` and `export * from` without exposing private imports.
+  namespaceExportsIncludeReexports: true,
 
   // TypeScript uses `.values()` / `.keys()` method-call syntax for collection
   // views -- no property-style accessors like C#'s `Dictionary<K,V>.Values` --

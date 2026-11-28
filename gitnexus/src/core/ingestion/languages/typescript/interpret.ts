@@ -200,29 +200,41 @@ export function interpretTsTypeBinding(captures: CaptureMatch): ParsedTypeBindin
   // shrinks the string).
   let prev = '';
   let rawType = typeCap.text.trim();
+  let unwrappedPath = false;
   while (prev !== rawType) {
     prev = rawType;
     rawType = stripReadonly(rawType);
     rawType = stripNullableUnion(rawType);
+    rawType = unwrapReturnType(rawType);
+    const afterTypeQuery = unwrapTypeQuery(rawType);
+    if (afterTypeQuery !== rawType) unwrappedPath = true;
+    rawType = afterTypeQuery;
+    const afterLookup = unwrapLookupType(rawType);
+    if (afterLookup !== rawType) unwrappedPath = true;
+    rawType = afterLookup;
     rawType = stripGeneric(rawType);
     rawType = stripArraySuffix(rawType);
   }
-  // Destructuring / member-alias / map-tuple / dotted-call-alias bindings
-  // carry receiver paths or sentinel strings that must survive verbatim.
-  // Also preserve dotted member-call callee text (`svc.getUser`) for
-  // `@type-binding.alias` — stripQualifier would reduce it to `getUser`,
-  // breaking compound-receiver's `obj.method()` split.
+  // Destructuring / member-alias / map-tuple / dotted-call-alias /
+  // lookup-type / ReturnType-path bindings carry receiver paths or sentinel
+  // strings that must survive verbatim. Also preserve dotted member-call callee
+  // text (`svc.getUser`) for `@type-binding.alias` — stripQualifier would
+  // reduce it to `getUser`, breaking compound-receiver's `obj.method()` split.
+  // Ordinary dotted type annotations (`models.User`, `Promise<models.User>`)
+  // still strip to `User` unless produced by lookup/type-query unwrapping.
   const isDestructured = captures['@type-binding.destructured'] !== undefined;
   const isMemberAlias = captures['@type-binding.member-alias'] !== undefined;
   const isMapTupleEntry = captures['@type-binding.map-tuple-entry'] !== undefined;
   const isInstanceofNarrow = captures['@type-binding.instanceof-narrow'] !== undefined;
   const isAlias = captures['@type-binding.alias'] !== undefined;
+  const isPathExpr = unwrappedPath || rawType.endsWith('()');
   const preserveRawTypeName =
     isDestructured ||
     isMemberAlias ||
     isMapTupleEntry ||
     isInstanceofNarrow ||
-    (isAlias && rawType.includes('.'));
+    (isAlias && rawType.includes('.')) ||
+    isPathExpr;
   if (!preserveRawTypeName) {
     rawType = stripQualifier(rawType);
   }
@@ -293,17 +305,138 @@ function stripNullableUnion(text: string): string {
   return text;
 }
 
+const SINGLE_ARG_TRANSPARENT_WRAPPERS = new Set([
+  'Promise',
+  'Array',
+  'ReadonlyArray',
+  'Readonly',
+  'Iterable',
+  'Iterator',
+  'AsyncIterable',
+  'AsyncIterator',
+  'AsyncGenerator',
+  'Generator',
+  'Set',
+  'ReadonlySet',
+  'List',
+  'Awaited',
+  'DurableObjectStub',
+]);
+
+const FIRST_ARG_UTILITY_WRAPPERS = new Set(['Pick', 'Omit', 'Partial', 'Readonly', 'Required']);
+
+/**
+ * Split balanced `<...>` arguments of `Wrapper<...>` at top-level commas,
+ * returning `{ wrapperName, args }` or `null` if `text` is not a complete
+ * generic application.
+ */
+function parseBalancedGeneric(text: string): { wrapperName: string; args: string[] } | null {
+  const lt = text.indexOf('<');
+  if (lt <= 0 || !text.endsWith('>')) return null;
+  const header = text.slice(0, lt).trim();
+  const dot = header.lastIndexOf('.');
+  const wrapperName = dot === -1 ? header : header.slice(dot + 1);
+  if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(wrapperName)) return null;
+  if (dot !== -1 && !/^[A-Za-z_][A-Za-z0-9_.]*$/.test(header)) return null;
+
+  const inner = text.slice(lt + 1, -1);
+  const args: string[] = [];
+  let angle = 0;
+  let paren = 0;
+  let bracket = 0;
+  let brace = 0;
+  let quote: string | null = null;
+  let start = 0;
+
+  for (let i = 0; i < inner.length; i++) {
+    const ch = inner[i]!;
+    if (quote !== null) {
+      if (ch === '\\') i++;
+      else if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === '"' || ch === "'" || ch === '`') {
+      quote = ch;
+      continue;
+    }
+    if (ch === '<') angle++;
+    else if (ch === '>') {
+      angle--;
+      if (angle < 0) return null;
+    } else if (ch === '(') paren++;
+    else if (ch === ')') paren--;
+    else if (ch === '[') bracket++;
+    else if (ch === ']') bracket--;
+    else if (ch === '{') brace++;
+    else if (ch === '}') brace--;
+    else if (ch === ',' && angle === 0 && paren === 0 && bracket === 0 && brace === 0) {
+      args.push(inner.slice(start, i).trim());
+      start = i + 1;
+    }
+  }
+  if (angle !== 0 || paren !== 0 || bracket !== 0 || brace !== 0 || quote !== null) return null;
+  args.push(inner.slice(start).trim());
+  return { wrapperName, args };
+}
+
+/** `typeof expr` -> `expr` (e.g. `typeof env.A.get` -> `env.A.get`). */
+function unwrapTypeQuery(text: string): string {
+  const match = text.match(/^typeof\s+([A-Za-z_$][\w$.]*)$/);
+  return match ? match[1]! : text;
+}
+
+/** `Base["prop1"]["prop2"]` -> `Base.prop1.prop2`. */
+function unwrapLookupType(text: string): string {
+  const match = text.match(
+    /^([A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)*)((?:\s*\[\s*['"][A-Za-z_$][\w$]*['"]\s*\])+)$/,
+  );
+  if (!match) return text;
+  const base = match[1]!;
+  const props: string[] = [];
+  const propRe = /\[\s*['"]([A-Za-z_$][\w$]*)['"]\s*\]/g;
+  let m: RegExpExecArray | null;
+  while ((m = propRe.exec(match[2]!)) !== null) {
+    props.push(m[1]!);
+  }
+  return props.length > 0 ? `${base}.${props.join('.')}` : text;
+}
+
+/** `ReturnType<typeof fn>` -> `fn()`, `ReturnType<Env["A"]["get"]>` -> `Env.A.get()`. */
+function unwrapReturnType(text: string): string {
+  const parsed = parseBalancedGeneric(text);
+  if (parsed === null || parsed.wrapperName !== 'ReturnType' || parsed.args.length !== 1) {
+    return text;
+  }
+  const arg = parsed.args[0]!;
+  const target = unwrapLookupType(unwrapTypeQuery(arg));
+  if (/^[A-Za-z_$][\w$.]*$/.test(target)) {
+    return `${target}()`;
+  }
+  return text;
+}
+
 /** Single-arg generic wrappers transparent to receiver-type chain
  *  propagation: `Promise<X>`, `Array<X>`, `ReadonlyArray<X>`,
  *  `Readonly<X>`, `Iterable<X>`, `Iterator<X>`, `Set<X>`, `List<X>`,
- *  `Map<X>` (single-arg form rare but kept for completeness), etc.
- *  Multi-arg generics (`Map<K, V>`, `Record<K, V>`) are left alone —
- *  element semantics aren't unambiguous. */
+ *  `DurableObjectStub<X>`, plus member-preserving utilities (`Pick<X, K>`,
+ *  `Omit<X, K>`, `Partial<X>`, `Required<X>`). */
 function stripGeneric(text: string): string {
-  const single = text.match(
-    /^(?:[A-Za-z_][A-Za-z0-9_]*\.)?(?:Promise|Array|ReadonlyArray|Readonly|Iterable|Iterator|AsyncIterable|AsyncIterator|AsyncGenerator|Generator|Set|ReadonlySet|List|Awaited)<([^,<>]+)>$/,
-  );
-  if (single !== null) return single[1].trim();
+  const parsed = parseBalancedGeneric(text);
+  if (parsed === null) return text;
+  if (
+    SINGLE_ARG_TRANSPARENT_WRAPPERS.has(parsed.wrapperName) &&
+    parsed.args.length === 1 &&
+    parsed.args[0]!.length > 0
+  ) {
+    return parsed.args[0]!;
+  }
+  if (
+    FIRST_ARG_UTILITY_WRAPPERS.has(parsed.wrapperName) &&
+    parsed.args.length >= 1 &&
+    parsed.args[0]!.length > 0
+  ) {
+    return parsed.args[0]!;
+  }
   return text;
 }
 
@@ -323,11 +456,12 @@ function stripArraySuffix(text: string): string {
   return text;
 }
 
-/** `models.User` → `User`. TS doesn't carry a qualified-suffix exception
- *  list today — `.values()` / `.keys()` use method-call syntax and are
- *  resolved via the member-call chain, not via a dotted type. */
+/** `models.User` → `User`. Does not strip dots inside `<...>` so
+ *  `DurableObjectNamespace<import("./chat").ChatAgent>` keeps its wrapper. */
 function stripQualifier(text: string): string {
-  const lastDot = text.lastIndexOf('.');
+  const angleIdx = text.indexOf('<');
+  const head = angleIdx === -1 ? text : text.slice(0, angleIdx);
+  const lastDot = head.lastIndexOf('.');
   if (lastDot === -1) return text;
   return text.slice(lastDot + 1);
 }

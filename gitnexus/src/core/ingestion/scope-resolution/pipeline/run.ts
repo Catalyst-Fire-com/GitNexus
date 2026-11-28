@@ -1251,6 +1251,7 @@ export function runScopeResolution(
         // member (Case 1). Without it a hub module's re-exported callable
         // resolves when CALLED and declines when REGISTERED.
         provider.namespaceExportsIncludeImportedNames === true,
+        provider.namespaceExportsIncludeReexports === true,
       );
   if (propertyDispatch.skippedKeys > 0) {
     // Never drop dispatch coverage silently: a hook table larger than the

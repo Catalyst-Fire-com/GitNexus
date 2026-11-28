@@ -2357,3 +2357,78 @@ export function findExportedDefIncludingImportedNames(
   }
   return picked;
 }
+
+/**
+ * Pick the unique def from `refs` matching `origin`, preferring class-like
+ * defs over values when tied, and returning `undefined` on ambiguity.
+ */
+function pickUniqueDefByOrigin(
+  refs: readonly BindingRef[],
+  origin: BindingRef['origin'],
+): SymbolDefinition | undefined {
+  let picked: SymbolDefinition | undefined;
+  for (const ref of refs) {
+    if (ref.origin !== origin) continue;
+    if (picked === undefined) {
+      picked = ref.def;
+      continue;
+    }
+    if (picked.nodeId === ref.def.nodeId) continue;
+    if (isClassLike(ref.def.type) && !isClassLike(picked.type)) {
+      picked = ref.def;
+      continue;
+    }
+    if (isClassLike(picked.type) && !isClassLike(ref.def.type)) continue;
+    return undefined;
+  }
+  return picked;
+}
+
+/**
+ * `findExportedDef`, then ECMAScript barrel re-exports (`export { X } from`
+ * with `origin === 'reexport'`, then `export * from` via expanded wildcard
+ * bindings or transitive `wildcard` / `wildcard-expanded` import edges).
+ * Private `import` bindings are excluded.
+ */
+export function findExportedOrReexportedDef(
+  targetFile: string,
+  memberName: string,
+  index: WorkspaceResolutionIndex,
+  scopes: ScopeResolutionIndexes,
+  visited = new Set<string>(),
+): SymbolDefinition | undefined {
+  if (visited.has(targetFile)) return undefined;
+  visited.add(targetFile);
+  const local = findExportedDef(targetFile, memberName, index);
+  if (local !== undefined) return local;
+  const moduleScope = index.moduleScopeByFile.get(targetFile);
+  if (moduleScope === undefined) return undefined;
+  const refs = lookupBindingsAt(moduleScope.id, memberName, scopes);
+  const directReexport =
+    pickUniqueDefByOrigin(refs, 'reexport') ?? pickUniqueDefByOrigin(refs, 'wildcard');
+  if (directReexport !== undefined) return directReexport;
+
+  // Languages without `expandsWildcardTo` (e.g. TypeScript) retain an
+  // unexpanded `wildcard-expanded` / `wildcard` edge with `targetDefId === undefined`
+  // on the barrel's module scope. Follow those edges transitively, refusing
+  // ambiguity when two distinct defs collide under the same exported name.
+  let picked: SymbolDefinition | undefined;
+  for (const edge of scopes.imports.get(moduleScope.id) ?? []) {
+    if (edge.targetFile === null || edge.targetDefId !== undefined) continue;
+    if (edge.kind !== 'wildcard-expanded') continue;
+    const candidate = findExportedOrReexportedDef(
+      edge.targetFile,
+      memberName,
+      index,
+      scopes,
+      visited,
+    );
+    if (candidate === undefined) continue;
+    if (picked === undefined) {
+      picked = candidate;
+    } else if (picked.nodeId !== candidate.nodeId) {
+      return undefined;
+    }
+  }
+  return picked;
+}

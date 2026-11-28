@@ -151,6 +151,7 @@ export function resolveValueRefTarget(
   scopes: ScopeResolutionIndexes,
   model: SemanticModel,
   publishesImportedNames: boolean,
+  publishesReexports = false,
 ): SymbolDefinition | undefined {
   const receiverName = site.explicitReceiver?.name;
   if (receiverName === undefined) {
@@ -178,6 +179,7 @@ export function resolveValueRefTarget(
     receiverName,
     scopes,
     publishesImportedNames,
+    publishesReexports,
   );
   if (viaNamespace !== undefined) {
     // `'owned'` is NOT "no answer" — it is "this receiver is a namespace handle
@@ -271,6 +273,7 @@ function findNamespaceValueRefTarget(
   receiverName: string,
   scopes: ScopeResolutionIndexes,
   publishesImportedNames: boolean,
+  publishesReexports: boolean,
 ): SymbolDefinition | 'owned' | undefined {
   const moduleScopeId = scopes.moduleScopes.get(filePath);
   if (moduleScopeId === undefined) return undefined;
@@ -308,7 +311,7 @@ function findNamespaceValueRefTarget(
   const local = uniqueMember(localRefs);
   if (local === 'ambiguous') return 'owned';
   if (local !== undefined) return local;
-  if (!publishesImportedNames) return 'owned';
+  if (!publishesImportedNames && !publishesReexports) return 'owned';
 
   // PRECEDENCE IS DECIDED BEFORE THE TYPE GATE, not by it. `uniqueMember`
   // applies `CALL_TARGET_TYPES` while it selects, so a target file declaring a
@@ -331,6 +334,18 @@ function findNamespaceValueRefTarget(
     return targetScopeId !== undefined && localRefs(targetScopeId).length > 0;
   });
   if (declaredLocally) return 'owned';
+
+  if (publishesReexports && !publishesImportedNames) {
+    const reexported = uniqueMember((scope) =>
+      lookupBindingsAt(scope, site.name, scopes).filter((ref) => ref.origin === 'reexport'),
+    );
+    if (reexported === 'ambiguous') return 'owned';
+    if (reexported !== undefined) return reexported;
+    const wildcarded = uniqueMember((scope) =>
+      lookupBindingsAt(scope, site.name, scopes).filter((ref) => ref.origin === 'wildcard'),
+    );
+    return wildcarded === 'ambiguous' || wildcarded === undefined ? 'owned' : wildcarded;
+  }
 
   // Then a name the target file publishes but did not declare — the hub case.
   // `lookupBindingsAt`, not `scopes.bindings`, because a hub's module scope owns
@@ -359,6 +374,7 @@ export function emitPropertyDispatchCalls(
    * so the CALL and the REGISTRATION forms of `hub.fn` cannot disagree.
    */
   publishesImportedNames = false,
+  publishesReexports = false,
 ): {
   usesEmitted: number;
   callsEmitted: number;
@@ -380,6 +396,7 @@ export function emitPropertyDispatchCalls(
         scopes,
         model,
         publishesImportedNames,
+        publishesReexports,
       );
       if (def === undefined) continue;
 

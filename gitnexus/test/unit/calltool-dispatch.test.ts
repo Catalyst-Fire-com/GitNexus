@@ -2679,6 +2679,48 @@ describe('LocalBackend.callTool', () => {
     expect(result.routes[0].runtimeEvidence).toEqual({ confirmed: false });
   });
 
+  it('shape_check filters to mismatched routes when mismatchesOnly or mismatches is true', async () => {
+    const rows = [
+      {
+        ...verbRow('GET', '/api/ok', 'api/ok.ts'),
+        responseKeys: ['id', 'name'],
+        consumerName: 'OkView',
+        consumerFile: 'src/OkView.tsx',
+        fetchReason: 'fetch-url-match|keys:id,name',
+      },
+      {
+        ...verbRow('GET', '/api/drift', 'api/drift.ts'),
+        responseKeys: ['id'],
+        consumerName: 'DriftView',
+        consumerFile: 'src/DriftView.tsx',
+        fetchReason: 'fetch-url-match|keys:id,missingField',
+      },
+    ];
+    vi.mocked(executeParameterized).mockResolvedValueOnce(rows);
+    const onlyMismatches = await backend.callTool('shape_check', { mismatchesOnly: true });
+    expect(onlyMismatches.routes).toHaveLength(1);
+    expect(onlyMismatches.routes[0].route).toBe('/api/drift');
+    expect(onlyMismatches.routes[0].status).toBe('MISMATCH');
+    expect(onlyMismatches.total).toBe(1);
+    expect(onlyMismatches.routesWithShapes).toBe(2);
+    expect(onlyMismatches.mismatches).toBe(1);
+
+    vi.mocked(executeParameterized).mockResolvedValueOnce(rows);
+    const aliasResult = await backend.callTool('shape_check', { mismatches: true });
+    expect(aliasResult.routes).toHaveLength(1);
+    expect(aliasResult.routes[0].route).toBe('/api/drift');
+    expect(aliasResult.total).toBe(1);
+    expect(aliasResult.routesWithShapes).toBe(2);
+
+    vi.mocked(executeParameterized).mockResolvedValueOnce([rows[0]]);
+    const noneResult = await backend.callTool('shape_check', { mismatches: true });
+    expect(noneResult.routes).toEqual([]);
+    expect(noneResult.total).toBe(0);
+    expect(noneResult.routesWithShapes).toBe(1);
+    expect(noneResult.mismatches).toBeUndefined();
+    expect(noneResult.message).toContain('No consumer/shape mismatches found');
+  });
+
   // The partial-middleware warning is driven by a per-handler verb count taken
   // from the UNFILTERED match, so a method-scoped query on a multi-verb handler
   // still flags partial middleware. Counting the filtered set would drop it.

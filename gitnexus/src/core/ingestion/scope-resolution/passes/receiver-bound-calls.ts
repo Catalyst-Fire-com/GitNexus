@@ -74,6 +74,7 @@ import {
   isReceiverOwnedButUnbound,
   findExportedDef,
   findExportedDefIncludingImportedNames,
+  findExportedOrReexportedDef,
   findOwnedMember,
   findReceiverTypeBinding,
   findValueBindingInScope,
@@ -186,6 +187,7 @@ type ReceiverBoundProviderSubset = Pick<
   | 'normalizeTypeArgument'
   | 'markConstructionSites'
   | 'namespaceExportsIncludeImportedNames'
+  | 'namespaceExportsIncludeReexports'
   | 'resolveNamespaceChains'
 >;
 
@@ -387,7 +389,9 @@ export function emitReceiverBoundCalls(
   const lookupNamespaceMember = (targetFile: string, name: string): SymbolDefinition | undefined =>
     provider.namespaceExportsIncludeImportedNames === true
       ? findExportedDefIncludingImportedNames(targetFile, name, index, scopes)
-      : findExportedDef(targetFile, name, index);
+      : provider.namespaceExportsIncludeReexports === true
+        ? findExportedOrReexportedDef(targetFile, name, index, scopes)
+        : findExportedDef(targetFile, name, index);
   // A class-like member `name` unique across `files`, or nothing — two
   // same-named classes behind one handle would mint a confident wrong edge.
   const uniqueClassAcross = (
@@ -520,6 +524,7 @@ export function emitReceiverBoundCalls(
     fieldFallback,
     elementTypeOf: provider.elementTypeOf,
     namespaceExportsIncludeImportedNames: provider.namespaceExportsIncludeImportedNames === true,
+    namespaceExportsIncludeReexports: provider.namespaceExportsIncludeReexports === true,
     hoistTypeBindingsToModule,
     stripReceiverCastExpressions: provider.stripReceiverCastExpressions === true,
     constructionSyntax: provider.constructionSyntax,
