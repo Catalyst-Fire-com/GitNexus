@@ -10976,9 +10976,17 @@ export class LocalBackend {
     };
   }
 
-  private async shapeCheck(repo: RepoHandle, params: { route?: string }): Promise<any> {
+  private async shapeCheck(
+    repo: RepoHandle,
+    params: { route?: string; mismatchesOnly?: boolean | string; mismatches?: boolean | string },
+  ): Promise<any> {
     await this.ensureInitialized(repo);
 
+    const mismatchesOnly =
+      params.mismatchesOnly === true ||
+      params.mismatchesOnly === 'true' ||
+      params.mismatches === true ||
+      params.mismatches === 'true';
     const routeFilter = params.route ? `AND n.name CONTAINS $route` : '';
     const queryParams = params.route ? { route: params.route } : {};
     const allRoutes = await this.fetchRoutesWithConsumers(repo.lbugPath, routeFilter, queryParams);
@@ -11044,19 +11052,23 @@ export class LocalBackend {
         };
       });
 
-    const mismatchCount = results.filter((r) => r.status === 'MISMATCH').length;
+    const mismatchRoutes = results.filter((r) => r.status === 'MISMATCH');
+    const mismatchCount = mismatchRoutes.length;
+    const returnedRoutes = mismatchesOnly ? mismatchRoutes : results;
 
     return {
-      routes: results,
-      total: results.length,
+      routes: returnedRoutes,
+      total: returnedRoutes.length,
       routesWithShapes: results.length,
       ...(mismatchCount > 0 ? { mismatches: mismatchCount } : {}),
       message:
         results.length === 0
           ? 'No routes with both response shapes and consumers found.'
-          : mismatchCount > 0
-            ? `Found ${results.length} route(s) with response shape data. ${mismatchCount} route(s) have consumer/shape mismatches.`
-            : `Found ${results.length} route(s) with response shape data and consumers.`,
+          : mismatchesOnly && mismatchCount === 0
+            ? `Checked ${results.length} route(s) with response shape data. No consumer/shape mismatches found.`
+            : mismatchCount > 0
+              ? `Found ${results.length} route(s) with response shape data. ${mismatchCount} route(s) have consumer/shape mismatches.`
+              : `Found ${results.length} route(s) with response shape data and consumers.`,
     };
   }
 
