@@ -1120,5 +1120,18 @@ describe('dispatch-guard route extraction', () => {
       // `link.url` is not a request path; only req/request carry the raw form.
       expect(paths(`function f(link) { if (link.url === '/api/x') { return 1 } }`)).toEqual([]);
     });
+
+    it('skips test files and test scripts such as scripts/test-*.mjs', () => {
+      const serverCode = `
+        createServer((request, response) => {
+          switch (request.url) {
+            case '/valid': return response.end('ok');
+            case '/not-found': return response.end('missing');
+          }
+        });
+      `;
+      expect(extract(serverCode, 'scripts/test-fetch-api-reference.mjs')).toEqual([]);
+      expect(extract(serverCode, 'test/server.test.js')).toEqual([]);
+    });
   });
 });

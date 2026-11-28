@@ -130,6 +130,12 @@ describe('normalizeFetchURL', () => {
     );
   });
 
+  it('strips trailing query template interpolation attached to a path segment', () => {
+    expect(normalizeFetchURL('`/api/season${q}`')).toBe('/api/season');
+    expect(normalizeFetchURL('`/api/items/${id}${qs}`')).toBe('/api/items/[param]');
+    expect(normalizeFetchURL('`/api/items/${id}`')).toBe('/api/items/[param]');
+  });
+
   it('strips backticks from template literals', () => {
     expect(normalizeFetchURL('`/api/grants`')).toBe('/api/grants');
   });

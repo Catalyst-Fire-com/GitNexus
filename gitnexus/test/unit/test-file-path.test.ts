@@ -42,7 +42,12 @@ describe('isTestFilePath — shared predicate', () => {
 
   // These were recognized by the MCP copy but NOT by entry-point scoring, so
   // they could be selected as process entry points.
-  for (const p of ['tests/fixtures/sample.py', 'tests/conftest.py']) {
+  for (const p of [
+    'tests/fixtures/sample.py',
+    'tests/conftest.py',
+    'scripts/test-fetch-api-reference.mjs',
+    'packages/app/scripts/test-smoke.ts',
+  ]) {
     it(`detects a test path entry-point scoring used to miss: ${p}`, () => {
       expect(isTestFilePath(p)).toBe(true);
     });

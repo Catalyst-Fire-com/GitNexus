@@ -72,8 +72,8 @@ export function normalizeFetchURL(rawURL: string): string | null {
   // Collapse interpolations before splitting, so the `?` of
   // `${repo ? `?repo=${repo}` : ''}` does not end the path; one glued to the
   // end of the last static segment is a query or suffix, not a segment.
-  let url = collapseInterpolations(unbound).split('?')[0];
-  url = url.replace(/([^/\uE000])\uE000+$/, '$1').replace(/\uE000/g, '[param]');
+  let url = collapseInterpolations(unbound).split(/[?#]/)[0];
+  url = url.replace(/([^/])\uE000+$/, '$1').replace(/\uE000/g, '[param]');
   // Strip file extensions from URLs (PHP projects use /api/upload.php but routes are /api/upload)
   url = url.replace(/\.(php|asp|aspx|jsp|cgi)$/, '');
   // With the base gone, a path whose every segment is a param (`${base}/${id}`,

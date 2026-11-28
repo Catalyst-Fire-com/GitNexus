@@ -40,6 +40,7 @@
 import type Parser from 'tree-sitter';
 import type { SyntaxNode } from 'tree-sitter';
 import type { ExtractedDecoratorRoute } from '../workers/parse-worker.js';
+import { isTestFilePath } from '../utils/test-file-path.js';
 
 /** Provenance stamped on the Route node, in place of `decorator-<name>`. */
 export const DISPATCH_GUARD_SOURCE = 'dispatch-guard-route';
@@ -735,6 +736,7 @@ export function extractDispatchGuardRoutes(
   filePath: string,
   lineOffset = 0,
 ): ExtractedDecoratorRoute[] {
+  if (isTestFilePath(filePath)) return [];
   // Every JS/TS file in every repo reaches this hook, so the walk is gated on a
   // substring test first — see PATH_TOKEN_HINT for why skipping is sound.
   if (!PATH_TOKEN_HINT.test(tree.rootNode.text)) return [];
