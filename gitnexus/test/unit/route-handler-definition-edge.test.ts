@@ -189,4 +189,83 @@ describe('routes phase — definition-level HANDLES_ROUTE', () => {
       generateId('File', TABLE_FILE),
     ]);
   });
+
+  it('scopes responseKeys per dispatch-guard branch instead of dumping sibling routes', async () => {
+    const workerFile = 'af/src/worker.ts';
+    const workerSource = [
+      'export default {',
+      '  async fetch(request: Request) {',
+      '    const { pathname } = new URL(request.url);',
+      '    if (pathname === "/api/version" || pathname === "/api/me") {',
+      '      if (request.method !== "GET") return new Response(null, { status: 405 });',
+      '    }',
+      '    if (pathname === "/api/version") {',
+      '      return Response.json({ worker: "af", version_id: null });',
+      '    }',
+      '    if (pathname === "/api/me") {',
+      '      return Response.json({ signed_in: true, email: null, chat });',
+      '    }',
+      '    return new Response("Not found", { status: 404 });',
+      '  },',
+      '};',
+    ].join('\n');
+
+    const fetchId = `Method:${workerFile}:fetch`;
+    const versionKey = routeNodeKey(undefined, '/api/version');
+    const meKey = routeNodeKey(undefined, '/api/me');
+    const repoPath = await fs.mkdtemp(path.join(os.tmpdir(), 'gitnexus-route-branch-scope-'));
+    await fs.mkdir(path.join(repoPath, 'af', 'src'), { recursive: true });
+    await fs.writeFile(path.join(repoPath, workerFile), workerSource);
+
+    const graph = createKnowledgeGraph();
+    graph.addNode({
+      id: fetchId,
+      label: 'Method',
+      properties: { name: 'fetch', filePath: workerFile, startLine: 1, endLine: 13 },
+    });
+
+    const parseOutput = {
+      allPaths: [workerFile],
+      allFetchCalls: [],
+      allFetchWrapperDefs: [],
+      allExtractedRoutes: [],
+      allDecoratorRoutes: [
+        {
+          filePath: workerFile,
+          routePath: '/api/version',
+          httpMethod: '',
+          decoratorName: 'dispatch-guard-route',
+          source: 'dispatch-guard-route',
+          lineNumber: 4,
+          handlerName: 'fetch',
+        },
+        {
+          filePath: workerFile,
+          routePath: '/api/me',
+          httpMethod: '',
+          decoratorName: 'dispatch-guard-route',
+          source: 'dispatch-guard-route',
+          lineNumber: 4,
+          handlerName: 'fetch',
+        },
+      ],
+      routeHandlerSymbols: new Map([
+        [versionKey, fetchId],
+        [meKey, fetchId],
+      ]),
+    } as unknown as ParseOutput;
+
+    try {
+      await routesPhase.execute(
+        { repoPath, graph, onProgress: () => {}, pipelineStart: Date.now() },
+        new Map([['parse', { phaseName: 'parse', output: parseOutput, durationMs: 0 }]]),
+      );
+      const versionNode = graph.getNode(generateId('Route', versionKey));
+      const meNode = graph.getNode(generateId('Route', meKey));
+      expect(versionNode?.properties.responseKeys).toEqual(['worker', 'version_id']);
+      expect(meNode?.properties.responseKeys).toEqual(['signed_in', 'email', 'chat']);
+    } finally {
+      await fs.rm(repoPath, { recursive: true, force: true });
+    }
+  });
 });

@@ -393,9 +393,82 @@ export const isHardcodedIgnoredDirectoryAtPath = (
   return name === 'env' && existsSync(nodePath.join(directoryPath, 'pyvenv.cfg'));
 };
 
+const IGNORE_WALK_CONCURRENCY = 32;
+
 /**
- * Load .gitignore and .gitnexusignore rules from the repo root.
- * Returns an `ignore` instance with all patterns, or null if no files found.
+ * Rebase patterns from a nested `.gitignore` / `.gitnexusignore` located at
+ * `dirRel` (POSIX relative directory path) so they evaluate against repository-
+ * root-relative paths in a single `Ignore` instance.
+ *
+ * Mirrors gitignore(5) anchoring:
+ *   - Patterns containing a non-trailing `/` are anchored to `dirRel`
+ *     (`/public` in `af/.gitignore` -> `/af/public`, `a/b` -> `/af/a/b`).
+ *   - Patterns without a non-trailing `/` match at any depth beneath `dirRel`
+ *     (`*.log` in `af/.gitignore` matches `af/a.log` and `af/sub/a.log`,
+ *     `dist/` matches `af/dist/` and `af/sub/dist/`).
+ *   - Leading `!` negations preserve their negation prefix (`!/public/keep.js` ->
+ *     `!/af/public/keep.js`, `!dist/` unignores `dist/` beneath `af`).
+ */
+export const rebaseIgnoreContent = (content: string, dirRel: string): string => {
+  const normalizedDir = dirRel.replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
+  if (!normalizedDir) return content;
+
+  const rebased: string[] = [];
+  for (const rawLine of content.split(/\r?\n/)) {
+    // Strip unescaped trailing spaces per gitignore(5), preserving `\ `.
+    let line = rawLine.replace(/(?<!\\) +$/, '');
+    if (!line || line.startsWith('#')) continue;
+
+    let negated = false;
+    if (line.startsWith('!')) {
+      negated = true;
+      line = line.slice(1);
+      if (!line) continue;
+    }
+
+    const dirOnly = line.endsWith('/') && !line.endsWith('\\/');
+    const core = dirOnly ? line.slice(0, -1) : line;
+    if (!core) continue;
+
+    const prefix = negated ? '!' : '';
+    const suffix = dirOnly ? '/' : '';
+
+    if (core.includes('/')) {
+      const clean = core.startsWith('/') ? core.slice(1) : core;
+      if (!clean) continue;
+      rebased.push(`${prefix}/${normalizedDir}/${clean}${suffix}`);
+    } else if (core === '**') {
+      rebased.push(`${prefix}/${normalizedDir}/**${suffix}`);
+    } else {
+      rebased.push(`${prefix}${normalizedDir}/**/${core}${suffix}`);
+    }
+  }
+
+  return rebased.join('\n');
+};
+
+const readIgnoreSourceFile = async (
+  repoRoot: string,
+  relFilePath: string,
+  strictRepoControlFiles: boolean,
+): Promise<string | null> => {
+  try {
+    return strictRepoControlFiles
+      ? await readRepoControlFile(repoRoot, relFilePath)
+      : await fs.readFile(nodePath.join(repoRoot, relFilePath), 'utf-8');
+  } catch (err: unknown) {
+    const code = (err as NodeJS.ErrnoException).code;
+    if (!strictRepoControlFiles && (code === 'ENOENT' || code === 'ENOTDIR')) return null;
+    if (strictRepoControlFiles) throw err;
+    logger.warn(`  Warning: could not read ${relFilePath}: ${(err as Error).message}`);
+    return null;
+  }
+};
+
+/**
+ * Load .gitignore and .gitnexusignore rules from the repo root and nested
+ * subdirectories. Returns an `ignore` instance with all patterns, or null if
+ * no files found.
  */
 export interface IgnoreOptions {
   /** Skip .gitignore parsing, only read .gitnexusignore. Defaults to GITNEXUS_NO_GITIGNORE env var. */
@@ -411,14 +484,20 @@ export const loadIgnoreRules = async (
   options?: IgnoreOptions,
 ): Promise<Ignore | null> => {
   const ig = ignore();
+  const gitnexusOverrideIg = ignore();
   let hasRules = false;
+  let hasGitignoreRules = false;
+  let hasGitnexusRules = false;
 
   // Mirror git's own precedence for ignore sources (gitignore(5)): patterns
   // from core.excludesFile are consulted first (lowest precedence — git's
   // real global, all-repos file), then $GIT_COMMON_DIR/info/exclude
   // (per-repo, untracked — no write access to the repo needed), then
-  // .gitignore/.gitnexusignore below. Later ig.add() calls win on
-  // conflicting patterns, matching git's own last-match-wins semantics (#2606).
+  // root .gitignore -> nested .gitignore (shallowest to deepest) ->
+  // root .gitnexusignore -> nested .gitnexusignore (shallowest to deepest).
+  // Later ig.add() calls win on conflicting patterns, matching git's own
+  // last-match-wins semantics (#2606) while keeping .gitnexusignore overrides
+  // effective over nested .gitignore files.
   const skipGlobalIgnore = options?.noGlobalIgnore ?? !!process.env.GITNEXUS_NO_GLOBAL_IGNORE;
   if (!skipGlobalIgnore) {
     const globalSources = [
@@ -430,6 +509,7 @@ export const loadIgnoreRules = async (
         const content = await fs.readFile(sourcePath, 'utf-8');
         ig.add(content);
         hasRules = true;
+        hasGitignoreRules = true;
       } catch (err: unknown) {
         const code = (err as NodeJS.ErrnoException).code;
         if (code !== 'ENOENT') {
@@ -441,22 +521,98 @@ export const loadIgnoreRules = async (
 
   // Allow users to bypass .gitignore parsing (e.g. when .gitignore accidentally excludes source files)
   const skipGitignore = options?.noGitignore ?? !!process.env.GITNEXUS_NO_GITIGNORE;
-  const filenames = skipGitignore ? ['.gitnexusignore'] : ['.gitignore', '.gitnexusignore'];
+  const strict = !!options?.strictRepoControlFiles;
+  const repoRoot = nodePath.resolve(repoPath);
+  const gitnexusEntries: string[] = [];
 
-  for (const filename of filenames) {
-    try {
-      const content = options?.strictRepoControlFiles
-        ? await readRepoControlFile(repoPath, filename)
-        : await fs.readFile(nodePath.join(repoPath, filename), 'utf-8');
-      if (content === null) continue;
-      ig.add(content);
-      hasRules = true;
-    } catch (err: unknown) {
-      const code = (err as NodeJS.ErrnoException).code;
-      if (!options?.strictRepoControlFiles && code === 'ENOENT') continue;
-      if (options?.strictRepoControlFiles) throw err;
-      logger.warn(`  Warning: could not read ${filename}: ${(err as Error).message}`);
+  const loadDirIgnoreFiles = async (dirRel: string): Promise<void> => {
+    const prefix = dirRel ? `${dirRel}/` : '';
+    if (!skipGitignore) {
+      const content = await readIgnoreSourceFile(repoRoot, `${prefix}.gitignore`, strict);
+      if (content !== null) {
+        const rebased = dirRel ? rebaseIgnoreContent(content, dirRel) : content;
+        if (rebased) {
+          ig.add(rebased);
+          hasRules = true;
+          hasGitignoreRules = true;
+        }
+      }
     }
+    const nexusContent = await readIgnoreSourceFile(repoRoot, `${prefix}.gitnexusignore`, strict);
+    if (nexusContent !== null) {
+      const rebased = dirRel ? rebaseIgnoreContent(nexusContent, dirRel) : nexusContent;
+      if (rebased) {
+        gitnexusEntries.push(rebased);
+        gitnexusOverrideIg.add(rebased);
+        hasRules = true;
+        hasGitnexusRules = true;
+      }
+    }
+  };
+
+  await loadDirIgnoreFiles('');
+
+  // Discover nested .gitignore / .gitnexusignore files level-by-level (BFS),
+  // pruning ignored and dot-directories immediately so huge vendor/build trees
+  // (e.g. node_modules, .git, af/public) are never walked.
+  let queue: string[] = [''];
+  while (queue.length > 0) {
+    const nextQueue: string[] = [];
+    for (let i = 0; i < queue.length; i += IGNORE_WALK_CONCURRENCY) {
+      const batch = queue.slice(i, i + IGNORE_WALK_CONCURRENCY);
+      const batchSubdirs = await Promise.all(
+        batch.map(async (dirRel) => {
+          const absDir = dirRel ? nodePath.join(repoRoot, dirRel) : repoRoot;
+          let entries;
+          try {
+            entries = await fs.readdir(absDir, { withFileTypes: true });
+          } catch {
+            return [] as string[];
+          }
+          const subdirs: string[] = [];
+          for (const entry of entries) {
+            // Dirent.isDirectory() returns false for symlinks, avoiding symlink cycles.
+            if (!entry.isDirectory()) continue;
+            // Dot-directories (.git, .next, .vscode, etc.) are excluded by glob's dot: false.
+            if (entry.name.startsWith('.')) continue;
+            const childRel = dirRel ? `${dirRel}/${entry.name}` : entry.name;
+            const childAbs = nodePath.join(repoRoot, childRel);
+
+            const unignoredByNexus =
+              hasGitnexusRules &&
+              hasExplicitUnignore(gitnexusOverrideIg, childRel) &&
+              !gitnexusOverrideIg.ignores(`${childRel}/`);
+
+            if (!unignoredByNexus) {
+              if (hasGitnexusRules && gitnexusOverrideIg.ignores(`${childRel}/`)) continue;
+              const unignoredByGitignore =
+                hasGitignoreRules &&
+                hasExplicitUnignore(ig, childRel) &&
+                !ig.ignores(`${childRel}/`);
+              if (!unignoredByGitignore && isHardcodedIgnoredDirectoryAtPath(repoRoot, childAbs)) {
+                continue;
+              }
+              if (hasGitignoreRules && ig.ignores(`${childRel}/`)) continue;
+            }
+            subdirs.push(childRel);
+          }
+          subdirs.sort();
+          return subdirs;
+        }),
+      );
+
+      for (const subdirs of batchSubdirs) {
+        for (const childRel of subdirs) {
+          await loadDirIgnoreFiles(childRel);
+          nextQueue.push(childRel);
+        }
+      }
+    }
+    queue = nextQueue;
+  }
+
+  for (const rebased of gitnexusEntries) {
+    ig.add(rebased);
   }
 
   return hasRules ? ig : null;

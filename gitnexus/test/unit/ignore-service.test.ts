@@ -7,6 +7,7 @@ import {
   isHardcodedIgnoredDirectory,
   loadIgnoreRules,
   createIgnoreFilter,
+  createWatchIgnorePredicate,
 } from '../../src/config/ignore-service.js';
 import { _captureLogger } from '../../src/core/logger.js';
 import * as git from '../../src/storage/git.js';
@@ -920,4 +921,73 @@ describe('loadIgnoreRules — git-native global ignore sources (#2606)', () => {
       await fs.chmod(coreExcludesPath, 0o644);
     },
   );
+});
+
+describe('nested .gitignore and .gitnexusignore support', () => {
+  let repoDir: string;
+
+  const mkPath = (rel: string) =>
+    ({
+      relative: () => rel.replace(/\\/g, '/'),
+      name: rel.split(/[/\\]/).pop() || rel,
+    }) as unknown as Parameters<Awaited<ReturnType<typeof createIgnoreFilter>>['ignored']>[0];
+
+  beforeEach(async () => {
+    repoDir = await fs.mkdtemp(path.join(os.tmpdir(), 'gn-nested-ignore-'));
+  });
+
+  afterEach(async () => {
+    await fs.rm(repoDir, { recursive: true, force: true });
+  });
+
+  it('honors anchored and unanchored patterns in nested .gitignore files', async () => {
+    await fs.mkdir(path.join(repoDir, 'af', 'public', 'assets'), { recursive: true });
+    await fs.mkdir(path.join(repoDir, 'af', 'src', 'public'), { recursive: true });
+    await fs.mkdir(path.join(repoDir, 'af', 'site', 'public', 'tools'), { recursive: true });
+    await fs.mkdir(path.join(repoDir, 'public'), { recursive: true });
+    await fs.writeFile(
+      path.join(repoDir, 'af', '.gitignore'),
+      '/public\n/site/public/tools\n*.customlog\n',
+    );
+
+    const filter = await createIgnoreFilter(repoDir);
+    const watchIgnored = await createWatchIgnorePredicate(repoDir);
+
+    // Anchored `/public` in `af/.gitignore` ignores `af/public/**` but NOT `af/src/public/**` or root `public/**`.
+    expect(filter.childrenIgnored(mkPath('af/public'))).toBe(true);
+    expect(filter.ignored(mkPath('af/public/assets/index-BxMRvGs6.js'))).toBe(true);
+    expect(watchIgnored('af/public/assets/index-BxMRvGs6.js')).toBe(true);
+
+    expect(filter.childrenIgnored(mkPath('af/src/public'))).toBe(false);
+    expect(filter.ignored(mkPath('af/src/public/router.ts'))).toBe(false);
+    expect(filter.ignored(mkPath('public/keep.ts'))).toBe(false);
+
+    // Multi-segment anchored `/site/public/tools` inside `af/`.
+    expect(filter.childrenIgnored(mkPath('af/site/public/tools'))).toBe(true);
+    expect(filter.ignored(mkPath('af/site/public/tools/bundle.js'))).toBe(true);
+
+    // Unanchored `*.customlog` inside `af/` ignores at any depth under `af/`, not outside `af/`.
+    expect(filter.ignored(mkPath('af/src/app.customlog'))).toBe(true);
+    expect(filter.ignored(mkPath('other/app.customlog'))).toBe(false);
+  });
+
+  it('preserves precedence: deeper .gitignore overrides root .gitignore, and .gitnexusignore overrides .gitignore', async () => {
+    await fs.mkdir(path.join(repoDir, 'af', 'local'), { recursive: true });
+    await fs.mkdir(path.join(repoDir, 'af', 'public'), { recursive: true });
+    await fs.mkdir(path.join(repoDir, 'other', 'local'), { recursive: true });
+    await fs.writeFile(path.join(repoDir, '.gitignore'), 'local/\n');
+    await fs.writeFile(path.join(repoDir, 'af', '.gitignore'), '!local/\n/public\n');
+    await fs.writeFile(path.join(repoDir, '.gitnexusignore'), '!af/public/\n');
+
+    const filter = await createIgnoreFilter(repoDir);
+
+    // Root `local/` still ignores `other/local`, while `af/.gitignore`'s `!local/` unignores `af/local`.
+    expect(filter.childrenIgnored(mkPath('other/local'))).toBe(true);
+    expect(filter.childrenIgnored(mkPath('af/local'))).toBe(false);
+    expect(filter.ignored(mkPath('af/local/keep.ts'))).toBe(false);
+
+    // Root `.gitnexusignore`'s `!af/public/` overrides `af/.gitignore`'s `/public`.
+    expect(filter.childrenIgnored(mkPath('af/public'))).toBe(false);
+    expect(filter.ignored(mkPath('af/public/ok.ts'))).toBe(false);
+  });
 });

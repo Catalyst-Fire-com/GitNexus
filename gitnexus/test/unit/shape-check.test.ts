@@ -53,6 +53,54 @@ describe('extractResponseShapes', () => {
     expect(result.responseKeys).toEqual(expect.arrayContaining(['data', 'total']));
     expect(result.errorKeys).toEqual(expect.arrayContaining(['error', 'details']));
   });
+
+  it('does not emit value literals, constants, or keywords as shorthand keys', () => {
+    const content = `
+      return Response.json({
+        ok: false,
+        active: true,
+        version_id: null,
+        list: undefined,
+        num: NaN,
+        inf: Infinity,
+        ttl_s: READ_KEY_TTL_S,
+        sub: me.subscriberId,
+        computed: fn(a, b),
+        items: [firstItem, secondItem],
+        label: cond ? leftVal : rightVal,
+        ...spreadCall(env),
+        chat,
+      });
+    `;
+    const result = extractResponseShapes(content);
+    expect(result.responseKeys).toEqual([
+      'ok',
+      'active',
+      'version_id',
+      'list',
+      'num',
+      'inf',
+      'ttl_s',
+      'sub',
+      'computed',
+      'items',
+      'label',
+      'chat',
+    ]);
+  });
+
+  it('ignores ResponseInit second-argument object when first arg is not an object literal', () => {
+    const content = `return Response.json(payload, { status: 200, headers: { 'Cache-Control': 'no-store' } });`;
+    const result = extractResponseShapes(content);
+    expect(result.responseKeys).toBeUndefined();
+    expect(result.errorKeys).toBeUndefined();
+  });
+
+  it('extracts shorthand key without trailing whitespace before closing brace', () => {
+    const content = `return Response.json({ok});`;
+    const result = extractResponseShapes(content);
+    expect(result.responseKeys).toEqual(['ok']);
+  });
 });
 
 describe('extractConsumerAccessedKeys', () => {

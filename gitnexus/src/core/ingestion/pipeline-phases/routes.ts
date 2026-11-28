@@ -100,6 +100,533 @@ function handlerSymbolContent(
     .join('\n');
 }
 
+const ROUTE_REGEX_PREFIX_KEYWORDS = new Set([
+  'return',
+  'throw',
+  'case',
+  'typeof',
+  'void',
+  'delete',
+  'await',
+  'yield',
+  'in',
+  'instanceof',
+  'new',
+  'else',
+  'do',
+]);
+
+function skipRouteRegexLiteral(content: string, slashIdx: number): number {
+  let inCharClass = false;
+  for (let k = slashIdx + 1; k < content.length; k++) {
+    const c = content[k];
+    if (c === '\\') {
+      k++;
+      continue;
+    }
+    if (c === '\n' || c === '\r') return slashIdx;
+    if (c === '[') {
+      inCharClass = true;
+      continue;
+    }
+    if (c === ']' && inCharClass) {
+      inCharClass = false;
+      continue;
+    }
+    if (c === '/' && !inCharClass) return k;
+  }
+  return slashIdx;
+}
+
+function skipJsSpacesAndComments(content: string, idx: number): number {
+  let p = idx;
+  while (p < content.length) {
+    const c = content[p];
+    if (c === ' ' || c === '\t' || c === '\n' || c === '\r') {
+      p++;
+      continue;
+    }
+    if (c === '/' && content[p + 1] === '/') {
+      p += 2;
+      while (p < content.length && content[p] !== '\n') p++;
+      continue;
+    }
+    if (c === '/' && content[p + 1] === '*') {
+      const end = content.indexOf('*/', p + 2);
+      p = end === -1 ? content.length : end + 2;
+      continue;
+    }
+    break;
+  }
+  return p;
+}
+
+/**
+ * Scan from an opening delimiter (`(` or `{`) to its matching closing delimiter,
+ * respecting JS/TS strings, template `${...}` interpolations, comments, and regexes.
+ */
+function scanBalancedJsDelimiter(content: string, openIdx: number, openCh: '(' | '{'): number {
+  const closeCh = openCh === '(' ? ')' : '}';
+  let depth = 0;
+  let inString: string | null = null;
+  let canStartRegex = true;
+  const templateBraceDepths: number[] = [];
+  let braceDepth = 0;
+
+  for (let i = openIdx; i < content.length; i++) {
+    const ch = content[i];
+    if (inString) {
+      if (ch === '\\') {
+        i++;
+        continue;
+      }
+      if (inString === '`' && ch === '$' && content[i + 1] === '{') {
+        templateBraceDepths.push(braceDepth);
+        braceDepth++;
+        inString = null;
+        canStartRegex = true;
+        i++;
+        continue;
+      }
+      if (ch === inString) {
+        inString = null;
+        canStartRegex = false;
+      }
+      continue;
+    }
+    if (ch === '/' && content[i + 1] === '/') {
+      while (i < content.length && content[i] !== '\n') i++;
+      continue;
+    }
+    if (ch === '/' && content[i + 1] === '*') {
+      const end = content.indexOf('*/', i + 2);
+      i = end === -1 ? content.length - 1 : end + 1;
+      continue;
+    }
+    if (ch === '/' && canStartRegex) {
+      i = skipRouteRegexLiteral(content, i);
+      canStartRegex = false;
+      continue;
+    }
+    if (ch === '"' || ch === "'" || ch === '`') {
+      inString = ch;
+      canStartRegex = false;
+      continue;
+    }
+    if (ch === '{') {
+      braceDepth++;
+      if (openCh === '{') depth++;
+      canStartRegex = true;
+      continue;
+    }
+    if (ch === '}') {
+      braceDepth--;
+      if (
+        templateBraceDepths.length > 0 &&
+        braceDepth === templateBraceDepths[templateBraceDepths.length - 1]
+      ) {
+        templateBraceDepths.pop();
+        inString = '`';
+        continue;
+      }
+      if (openCh === '{') {
+        depth--;
+        if (depth === 0) return i;
+      }
+      canStartRegex = true;
+      continue;
+    }
+    if (openCh === '(') {
+      if (ch === '(') {
+        depth++;
+        canStartRegex = true;
+        continue;
+      }
+      if (ch === ')') {
+        depth--;
+        if (depth === 0) return i;
+        canStartRegex = false;
+        continue;
+      }
+    }
+    if (/[a-zA-Z_$]/.test(ch)) {
+      let end = i + 1;
+      while (end < content.length && /[a-zA-Z0-9_$]/.test(content[end])) end++;
+      canStartRegex = ROUTE_REGEX_PREFIX_KEYWORDS.has(content.slice(i, end));
+      i = end - 1;
+      continue;
+    }
+    if ('([,;:?=!&|~^+-*%<>'.includes(ch)) {
+      canStartRegex = true;
+    } else if (!/\s/.test(ch)) {
+      canStartRegex = false;
+    }
+  }
+  return -1;
+}
+
+/** Scan a single-statement `if (...)` body (without outer `{...}`) until its terminating `;` or newline. */
+function scanSingleStatementEnd(content: string, startIdx: number): number {
+  let parenDepth = 0;
+  let braceDepth = 0;
+  let bracketDepth = 0;
+  let inString: string | null = null;
+  let canStartRegex = true;
+
+  for (let i = startIdx; i < content.length; i++) {
+    const ch = content[i];
+    if (inString) {
+      if (ch === '\\') {
+        i++;
+        continue;
+      }
+      if (ch === inString) {
+        inString = null;
+        canStartRegex = false;
+      }
+      continue;
+    }
+    if (ch === '/' && content[i + 1] === '/') {
+      while (i < content.length && content[i] !== '\n') i++;
+      if (parenDepth === 0 && braceDepth === 0 && bracketDepth === 0) return i;
+      continue;
+    }
+    if (ch === '/' && content[i + 1] === '*') {
+      const end = content.indexOf('*/', i + 2);
+      i = end === -1 ? content.length - 1 : end + 1;
+      continue;
+    }
+    if (ch === '/' && canStartRegex) {
+      i = skipRouteRegexLiteral(content, i);
+      canStartRegex = false;
+      continue;
+    }
+    if (ch === '"' || ch === "'" || ch === '`') {
+      inString = ch;
+      canStartRegex = false;
+      continue;
+    }
+    if (ch === '(') parenDepth++;
+    else if (ch === ')' && parenDepth > 0) parenDepth--;
+    else if (ch === '{') braceDepth++;
+    else if (ch === '}' && braceDepth > 0) braceDepth--;
+    else if (ch === '[') bracketDepth++;
+    else if (ch === ']' && bracketDepth > 0) bracketDepth--;
+    else if (ch === ';' && parenDepth === 0 && braceDepth === 0 && bracketDepth === 0) {
+      return i + 1;
+    } else if (ch === '\n' && parenDepth === 0 && braceDepth === 0 && bracketDepth === 0) {
+      const trimmed = content.slice(startIdx, i).trim();
+      if (trimmed.length > 0 && !/[(\[{,+\-*/?:=&|]$/.test(trimmed)) {
+        return i;
+      }
+    }
+
+    if (/[a-zA-Z_$]/.test(ch)) {
+      let end = i + 1;
+      while (end < content.length && /[a-zA-Z0-9_$]/.test(content[end])) end++;
+      canStartRegex = ROUTE_REGEX_PREFIX_KEYWORDS.has(content.slice(i, end));
+      i = end - 1;
+    } else if ('([,;:?=!&|~^+-*%<>{'.includes(ch)) {
+      canStartRegex = true;
+    } else if (!/\s/.test(ch)) {
+      canStartRegex = false;
+    }
+  }
+  return content.length;
+}
+
+/** Extract the `if (...) { ... }` or single-statement `if (...) stmt` starting at `ifStart`. */
+function extractIfStatementRange(
+  content: string,
+  ifStart: number,
+  openParenIdx: number,
+): [number, number] | undefined {
+  const closeParenIdx = scanBalancedJsDelimiter(content, openParenIdx, '(');
+  if (closeParenIdx === -1) return undefined;
+  const bodyStart = skipJsSpacesAndComments(content, closeParenIdx + 1);
+  if (bodyStart >= content.length) return undefined;
+  if (content[bodyStart] === '{') {
+    const closeBraceIdx = scanBalancedJsDelimiter(content, bodyStart, '{');
+    if (closeBraceIdx === -1) return undefined;
+    return [ifStart, closeBraceIdx + 1];
+  }
+  return [ifStart, scanSingleStatementEnd(content, bodyStart)];
+}
+
+/** Extract a `switch` `case` arm starting after `:` up to the next top-level `case`/`default`/`}`. */
+function extractSwitchCaseRange(
+  content: string,
+  caseStart: number,
+  colonIdx: number,
+): [number, number] {
+  let braceDepth = 0;
+  let parenDepth = 0;
+  let inString: string | null = null;
+  let canStartRegex = true;
+
+  for (let i = colonIdx + 1; i < content.length; i++) {
+    const ch = content[i];
+    if (inString) {
+      if (ch === '\\') {
+        i++;
+        continue;
+      }
+      if (ch === inString) {
+        inString = null;
+        canStartRegex = false;
+      }
+      continue;
+    }
+    if (ch === '/' && content[i + 1] === '/') {
+      while (i < content.length && content[i] !== '\n') i++;
+      continue;
+    }
+    if (ch === '/' && content[i + 1] === '*') {
+      const end = content.indexOf('*/', i + 2);
+      i = end === -1 ? content.length - 1 : end + 1;
+      continue;
+    }
+    if (ch === '/' && canStartRegex) {
+      i = skipRouteRegexLiteral(content, i);
+      canStartRegex = false;
+      continue;
+    }
+    if (ch === '"' || ch === "'" || ch === '`') {
+      inString = ch;
+      canStartRegex = false;
+      continue;
+    }
+    if (ch === '{') {
+      braceDepth++;
+      canStartRegex = true;
+      continue;
+    }
+    if (ch === '}') {
+      if (braceDepth === 0) return [caseStart, i];
+      braceDepth--;
+      canStartRegex = true;
+      continue;
+    }
+    if (ch === '(') {
+      parenDepth++;
+      canStartRegex = true;
+      continue;
+    }
+    if (ch === ')' && parenDepth > 0) {
+      parenDepth--;
+      canStartRegex = false;
+      continue;
+    }
+    if (braceDepth === 0 && parenDepth === 0 && /[a-zA-Z_$]/.test(ch)) {
+      let end = i + 1;
+      while (end < content.length && /[a-zA-Z0-9_$]/.test(content[end])) end++;
+      const word = content.slice(i, end);
+      if (
+        (word === 'case' && /\s/.test(content[end] ?? '')) ||
+        (word === 'default' && content[skipJsSpacesAndComments(content, end)] === ':')
+      ) {
+        return [caseStart, i];
+      }
+      canStartRegex = ROUTE_REGEX_PREFIX_KEYWORDS.has(word);
+      i = end - 1;
+      continue;
+    }
+    if ('([,;:?=!&|~^+-*%<>'.includes(ch)) canStartRegex = true;
+    else if (!/\s/.test(ch)) canStartRegex = false;
+  }
+  return [caseStart, content.length];
+}
+
+function conditionMatchesMethod(condText: string, method?: string): boolean {
+  if (!method) return true;
+  const verbs = new Set<string>();
+  const verbPattern = /(['"`])(GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)\1/gi;
+  let m: RegExpExecArray | null;
+  while ((m = verbPattern.exec(condText)) !== null) {
+    verbs.add(m[2].toUpperCase());
+  }
+  return verbs.size === 0 || verbs.has(method.toUpperCase());
+}
+
+/** Find the enclosing `if (` header containing `pos`, if `pos` sits in its condition. */
+function findEnclosingIfHeader(
+  content: string,
+  pos: number,
+): { ifStart: number; openParenIdx: number } | undefined {
+  let parenDepth = 0;
+  let inString: string | null = null;
+  const limit = Math.max(0, pos - 600);
+
+  for (let i = pos - 1; i >= limit; i--) {
+    const ch = content[i];
+    if (inString) {
+      if (ch === inString && content[i - 1] !== '\\') inString = null;
+      continue;
+    }
+    if (ch === '"' || ch === "'" || ch === '`') {
+      inString = ch;
+      continue;
+    }
+    if (ch === ')') {
+      parenDepth++;
+      continue;
+    }
+    if (ch === '(') {
+      if (parenDepth > 0) {
+        parenDepth--;
+        continue;
+      }
+      // Check if preceded by `if` keyword (not `else if` split — `if` itself starts at `if`)
+      let kwEnd = i - 1;
+      while (kwEnd >= limit && /\s/.test(content[kwEnd])) kwEnd--;
+      if (
+        kwEnd >= 1 &&
+        content[kwEnd] === 'f' &&
+        content[kwEnd - 1] === 'i' &&
+        (kwEnd - 2 < 0 || !/[a-zA-Z0-9_$]/.test(content[kwEnd - 2]))
+      ) {
+        return { ifStart: kwEnd - 1, openParenIdx: i };
+      }
+      return undefined;
+    }
+    if ((ch === '{' || ch === ';') && parenDepth === 0) {
+      return undefined;
+    }
+  }
+  return undefined;
+}
+
+/**
+ * Narrow a shared handler/file source down to the branch(es) serving `(url, method)`
+ * so response-shape extraction only inspects the route's own responses instead
+ * of every sibling route in a single dispatcher file/function.
+ */
+function extractRouteBranchContent(
+  content: string,
+  url: string,
+  method?: string,
+  relLine?: number,
+): string | undefined {
+  const ranges: Array<[number, number]> = [];
+
+  // Pass 1: Match literal URL comparisons (`if (... '/api/me' ...)`, `case '/api/me':`,
+  // or `app.get('/api/me', ...)`). Finds all branches for the URL even when
+  // dedup recorded an earlier method-guard line.
+  const literalPattern = new RegExp(`(['"\`])${escapeRegex(url)}\\1`, 'g');
+  let match: RegExpExecArray | null;
+  while ((match = literalPattern.exec(content)) !== null) {
+    const matchStart = match.index;
+    const matchEnd = matchStart + match[0].length;
+
+    // Check `case '/path':`
+    const lineStart = content.lastIndexOf('\n', matchStart - 1) + 1;
+    const beforeOnLine = content.slice(lineStart, matchStart);
+    const caseMatch = /\bcase\s+$/.exec(beforeOnLine);
+    if (caseMatch) {
+      const colonIdx = skipJsSpacesAndComments(content, matchEnd);
+      if (content[colonIdx] === ':') {
+        ranges.push(extractSwitchCaseRange(content, lineStart + caseMatch.index, colonIdx));
+        continue;
+      }
+    }
+
+    // Check `app.get('/path', ...)` / `router.post('/path', ...)`
+    const callPrefix = content.slice(Math.max(0, matchStart - 40), matchStart);
+    const routerCallMatch = /\.(get|post|put|patch|delete|head|options|all|use)\s*\(\s*$/i.exec(
+      callPrefix,
+    );
+    if (routerCallMatch) {
+      const callVerb = routerCallMatch[1].toUpperCase();
+      if (method && callVerb !== 'ALL' && callVerb !== 'USE' && callVerb !== method.toUpperCase()) {
+        continue;
+      }
+      const openParenIdx = content.lastIndexOf('(', matchStart);
+      if (openParenIdx !== -1) {
+        const closeParenIdx = scanBalancedJsDelimiter(content, openParenIdx, '(');
+        if (closeParenIdx !== -1) {
+          ranges.push([openParenIdx, closeParenIdx + 1]);
+          continue;
+        }
+      }
+    }
+
+    // Check `if (... pathname === '/path' ...)`
+    const ifHeader = findEnclosingIfHeader(content, matchStart);
+    if (ifHeader) {
+      const beforeMatch = content.slice(Math.max(0, matchStart - 8), matchStart).trimEnd();
+      const afterMatch = content
+        .slice(matchEnd, Math.min(content.length, matchEnd + 8))
+        .trimStart();
+      if (beforeMatch.endsWith('!=') || afterMatch.startsWith('!=')) {
+        continue;
+      }
+      const closeParenIdx = scanBalancedJsDelimiter(content, ifHeader.openParenIdx, '(');
+      if (closeParenIdx === -1) continue;
+      const condText = content.slice(ifHeader.openParenIdx, closeParenIdx + 1);
+      if (!conditionMatchesMethod(condText, method)) continue;
+
+      const range = extractIfStatementRange(content, ifHeader.ifStart, ifHeader.openParenIdx);
+      if (range) ranges.push(range);
+    }
+  }
+
+  // Pass 2: Fallback by line number for regex / constant-folded dispatch guards.
+  if (ranges.length === 0 && relLine !== undefined && relLine >= 1) {
+    const lines = content.split(/\r?\n/);
+    if (relLine <= lines.length) {
+      let lineOffset = 0;
+      for (let i = 0; i < relLine - 1; i++) {
+        lineOffset += lines[i].length + 1;
+      }
+      const searchStart = Math.max(
+        0,
+        lineOffset -
+          lines
+            .slice(Math.max(0, relLine - 5), relLine - 1)
+            .reduce((acc, l) => acc + l.length + 1, 0),
+      );
+      const lineEnd = Math.min(content.length, lineOffset + lines[relLine - 1].length);
+      const windowText = content.slice(searchStart, lineEnd);
+
+      const caseOnLine = /\bcase\b/.exec(lines[relLine - 1]);
+      if (caseOnLine) {
+        const caseStart = lineOffset + caseOnLine.index;
+        const colonIdx = lines[relLine - 1].indexOf(':', caseOnLine.index);
+        if (colonIdx !== -1) {
+          ranges.push(extractSwitchCaseRange(content, caseStart, lineOffset + colonIdx));
+        }
+      } else {
+        const ifMatches = [...windowText.matchAll(/\bif\s*\(/g)];
+        const lastIf = ifMatches[ifMatches.length - 1];
+        if (lastIf && lastIf.index !== undefined) {
+          const ifStart = searchStart + lastIf.index;
+          const openParenIdx = ifStart + lastIf[0].length - 1;
+          const range = extractIfStatementRange(content, ifStart, openParenIdx);
+          if (range && range[1] >= lineOffset) {
+            ranges.push(range);
+          }
+        }
+      }
+    }
+  }
+
+  if (ranges.length === 0) return undefined;
+
+  // Deduplicate contained/overlapping ranges in document order.
+  ranges.sort((a, b) => a[0] - b[0] || b[1] - a[1]);
+  const deduped: Array<[number, number]> = [];
+  for (const [start, end] of ranges) {
+    const prev = deduped[deduped.length - 1];
+    if (prev && start >= prev[0] && end <= prev[1]) continue;
+    if (prev && start < prev[1]) {
+      prev[1] = Math.max(prev[1], end);
+    } else {
+      deduped.push([start, end]);
+    }
+  }
+  return deduped.map(([start, end]) => content.slice(start, end)).join('\n');
+}
+
 const TEMPLATE_URL_PATTERNS: readonly RegExp[] = [
   /\b(?:action|href)\s*=\s*["']([^"']+)["']/gi,
   /\burl\s*:\s*["']([^"']+)["'](?!\s*\+)/g,
@@ -288,27 +815,35 @@ export const routesPhase: PipelinePhase<RoutesOutput> = {
 
     let duplicateRoutes = 0;
     const namedRouteRegistry = new Map<string, string>();
+    const routeLineNumbers = new Map<string, number>();
     // Routes are keyed by their `(method, url)` identity (#2289): a same-URL
     // multi-verb pair (`GET /x` + `POST /x`) is two entries, not one. Method-less
     // / wildcard routes key by URL (see `routeNodeKey`), so filesystem/resource
     // routes stay byte-identical. A true duplicate (same method AND url) is still
     // dropped.
-    const addRoute = (url: string, entry: Omit<RouteEntry, 'url'>) => {
+    const addRoute = (url: string, entry: Omit<RouteEntry, 'url'>, lineNumber?: number) => {
       const key = routeNodeKey(entry.method, url);
       if (routeRegistry.has(key)) {
         duplicateRoutes++;
         return;
       }
       routeRegistry.set(key, { ...entry, url });
+      if (typeof lineNumber === 'number' && Number.isInteger(lineNumber) && lineNumber > 0) {
+        routeLineNumbers.set(key, lineNumber);
+      }
     };
     for (const route of allExtractedRoutes) {
       if (!route.routePath) continue;
       const routeUrl = normalizeExtractedRoutePath(route.routePath, route.prefix);
-      addRoute(routeUrl, {
-        filePath: route.filePath,
-        source: 'framework-route',
-        method: normalizeRouteMethod(route.httpMethod),
-      });
+      addRoute(
+        routeUrl,
+        {
+          filePath: route.filePath,
+          source: 'framework-route',
+          method: normalizeRouteMethod(route.httpMethod),
+        },
+        route.lineNumber,
+      );
       if (route.routeName && !namedRouteRegistry.has(route.routeName)) {
         namedRouteRegistry.set(route.routeName, routeUrl);
       }
@@ -324,14 +859,18 @@ export const routesPhase: PipelinePhase<RoutesOutput> = {
       // A data-table entry is only a provider route once its static handler has
       // been proven. Other route sources retain their historical fallback.
       if (dr.source === DATA_ROUTE_TABLE_SOURCE && !routeHandlerSymbols.has(routeKey)) continue;
-      addRoute(url, {
-        filePath: dr.filePath,
-        // A route extracted from a file's own AST is usually a decorator; a
-        // dispatch guard is the same transport with different provenance, and
-        // says so (`ExtractedDecoratorRoute.source`).
-        source: dr.source ?? `decorator-${dr.decoratorName}`,
-        method,
-      });
+      addRoute(
+        url,
+        {
+          filePath: dr.filePath,
+          // A route extracted from a file's own AST is usually a decorator; a
+          // dispatch guard is the same transport with different provenance, and
+          // says so (`ExtractedDecoratorRoute.source`).
+          source: dr.source ?? `decorator-${dr.decoratorName}`,
+          method,
+        },
+        dr.lineNumber,
+      );
     }
 
     let handlerContents: Map<string, string> | undefined;
@@ -354,14 +893,58 @@ export const routesPhase: PipelinePhase<RoutesOutput> = {
         routes.map(({ handlerPath }) => handlerPath),
       );
 
+      const symbolRouteCounts = new Map<string, number>();
+      const unsymbolizedFileCounts = new Map<string, number>();
+      for (const { handlerSymbol, handlerPath } of routes) {
+        if (handlerSymbol && handlerSymbol.node.properties.filePath === handlerPath) {
+          symbolRouteCounts.set(
+            handlerSymbol.id,
+            (symbolRouteCounts.get(handlerSymbol.id) ?? 0) + 1,
+          );
+        } else {
+          unsymbolizedFileCounts.set(
+            handlerPath,
+            (unsymbolizedFileCounts.get(handlerPath) ?? 0) + 1,
+          );
+        }
+      }
+
       for (const { routeKey, entry, handlerSymbol, handlerPath } of routes) {
         const { source: routeSource, method: routeMethod, url } = entry;
         const content = handlerContents.get(handlerPath);
         const handlerSymbolId = handlerSymbol?.id;
-        const analysisContent =
-          entry.source === DATA_ROUTE_TABLE_SOURCE && content
-            ? handlerSymbolContent(content, handlerSymbol?.node)
-            : content;
+
+        const sameFileHandler =
+          handlerSymbol && handlerSymbol.node.properties.filePath === handlerPath
+            ? handlerSymbol
+            : undefined;
+        let analysisContent = content;
+        let contentStartLine = 1;
+        if (content && sameFileHandler) {
+          const sliced = handlerSymbolContent(content, sameFileHandler.node);
+          if (sliced !== undefined) {
+            analysisContent = sliced;
+            const startLine = sameFileHandler.node.properties.startLine;
+            if (typeof startLine === 'number') contentStartLine = startLine + 1;
+          }
+        }
+
+        const sharesScope = sameFileHandler
+          ? (symbolRouteCounts.get(sameFileHandler.id) ?? 0) > 1
+          : (unsymbolizedFileCounts.get(handlerPath) ?? 0) > 1;
+        if (analysisContent && sharesScope && entry.source !== DATA_ROUTE_TABLE_SOURCE) {
+          const routeLine = routeLineNumbers.get(routeKey);
+          const relLine = routeLine !== undefined ? routeLine - contentStartLine + 1 : undefined;
+          const branchContent = extractRouteBranchContent(
+            analysisContent,
+            url,
+            routeMethod,
+            relLine,
+          );
+          if (branchContent !== undefined) {
+            analysisContent = branchContent;
+          }
+        }
 
         const { responseKeys, errorKeys } = analysisContent
           ? handlerPath.endsWith('.php')
