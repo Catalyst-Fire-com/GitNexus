@@ -146,6 +146,17 @@ export function workflowHost(env: Pick<Env, "VAULT"> & { OTHER?: string }, id: s
   return env.VAULT.get(id).explore();
 }
 `,
+      'app/api/room/seen/route.ts': `export async function POST() { return new Response("ok"); }\n`,
+      'app/api/site/fail/route.ts': `export async function POST() { return new Response("ok"); }\n`,
+      'app/api/page/live/route.ts': `export async function GET() { return new Response("ok"); }\n`,
+      'src/site-client.ts': `declare const ORIGIN: string;
+declare const location: { protocol: string; host: string };
+export function sendTelemetry(room: string, body: string) {
+  navigator.sendBeacon("/api/room/seen", JSON.stringify({ room }));
+  navigator.sendBeacon?.(\`\${ORIGIN}/api/site/fail\`, body);
+  return new WebSocket(\`\${location.protocol === "https:" ? "wss" : "ws"}://\${location.host}/api/page/live\`);
+}
+`,
     });
     result = await runPipelineFromRepo(repoDir, () => {});
   }, 120_000);
@@ -162,6 +173,11 @@ export function workflowHost(env: Pick<Env, "VAULT"> & { OTHER?: string }, id: s
         e.source === source &&
         e.target === target &&
         (targetFileSubstr === undefined || e.targetFilePath.includes(targetFileSubstr)),
+    );
+
+  const hasFetch = (sourceFileSubstr: string, routeTarget: string) =>
+    getRelationships(result, 'FETCHES').some(
+      (e) => e.sourceFilePath.includes(sourceFileSubstr) && e.target === routeTarget,
     );
 
   it('resolves .call(this), .apply(this), await .call<...>(this), and barrel namespace .call(this.asTreeHost)', () => {
@@ -197,5 +213,11 @@ export function workflowHost(env: Pick<Env, "VAULT"> & { OTHER?: string }, id: s
     expect(hasCall('runIntersectHost', 'emailFacts', 'vault.ts')).toBe(true);
     expect(hasCall('runInlineThisPick', 'returnFacts', 'vault.ts')).toBe(true);
     expect(hasCall('workflowHost', 'explore', 'vault.ts')).toBe(true);
+  });
+
+  it('extracts navigator.sendBeacon (including optional chaining) and WebSocket route fetches', () => {
+    expect(hasFetch('site-client.ts', '/api/room/seen')).toBe(true);
+    expect(hasFetch('site-client.ts', '/api/site/fail')).toBe(true);
+    expect(hasFetch('site-client.ts', '/api/page/live')).toBe(true);
   });
 });
