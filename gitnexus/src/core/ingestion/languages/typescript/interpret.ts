@@ -283,13 +283,13 @@ function normalizeBindingTypeWithMeta(text: string): {
   let type = text.trim();
   let unwrappedPath = false;
   for (;;) {
-    let next = stripNullableUnion(stripReadonly(type));
-    const afterReturnType = unwrapReturnType(next);
-    if (afterReturnType !== next) unwrappedPath = true;
-    next = afterReturnType;
-    const afterLookup = unwrapLookupType(next);
-    if (afterLookup !== next) unwrappedPath = true;
-    next = stripArraySuffix(stripGeneric(afterLookup));
+    const afterIntersection = stripObjectIntersection(stripNullableUnion(stripReadonly(type)));
+    if (afterIntersection.unwrappedPath) unwrappedPath = true;
+    const afterReturnType = unwrapReturnType(afterIntersection.rawType);
+    if (afterReturnType !== afterIntersection.rawType) unwrappedPath = true;
+    const afterLookup = unwrapLookupType(afterReturnType);
+    if (afterLookup !== afterReturnType) unwrappedPath = true;
+    const next = stripArraySuffix(stripGeneric(afterLookup));
     if (next === type) return { rawType: type, unwrappedPath };
     type = next;
   }
@@ -372,6 +372,102 @@ function stripNullableUnion(text: string): string {
   const nonNull = parts.filter((p) => !NULLS.has(p));
   if (nonNull.length === 1) return nonNull[0];
   return text;
+}
+
+/** Split an intersection at top-level `&` boundaries, unwrapping redundant
+ *  outer parentheses that enclose the whole expression. */
+function splitTopLevelAmpersands(text: string): string[] {
+  let candidate = text.trim();
+  while (candidate.startsWith('(') && candidate.endsWith(')')) {
+    let depth = 0;
+    let quote: string | null = null;
+    let wrapsWhole = true;
+    for (let i = 0; i < candidate.length - 1; i++) {
+      const ch = candidate[i]!;
+      if (quote !== null) {
+        if (ch === '\\') i++;
+        else if (ch === quote) quote = null;
+        continue;
+      }
+      if (ch === '"' || ch === "'" || ch === '`') {
+        quote = ch;
+        continue;
+      }
+      if (ch === '(') depth++;
+      else if (ch === ')') {
+        depth--;
+        if (depth === 0) {
+          wrapsWhole = false;
+          break;
+        }
+      }
+    }
+    if (!wrapsWhole) break;
+    candidate = candidate.slice(1, -1).trim();
+  }
+
+  const arms: string[] = [];
+  let angle = 0;
+  let paren = 0;
+  let bracket = 0;
+  let brace = 0;
+  let quote: string | null = null;
+  let start = 0;
+
+  for (let i = 0; i < candidate.length; i++) {
+    const ch = candidate[i]!;
+    if (quote !== null) {
+      if (ch === '\\') i++;
+      else if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === '"' || ch === "'" || ch === '`') {
+      quote = ch;
+      continue;
+    }
+    if (ch === '<') angle++;
+    else if (ch === '>') angle = Math.max(0, angle - 1);
+    else if (ch === '(') paren++;
+    else if (ch === ')') paren = Math.max(0, paren - 1);
+    else if (ch === '[') bracket++;
+    else if (ch === ']') bracket = Math.max(0, bracket - 1);
+    else if (ch === '{') brace++;
+    else if (ch === '}') brace = Math.max(0, brace - 1);
+    else if (ch === '&' && angle === 0 && paren === 0 && bracket === 0 && brace === 0) {
+      const arm = candidate.slice(start, i).trim();
+      if (arm.length > 0) arms.push(arm);
+      start = i + 1;
+    }
+  }
+  const tail = candidate.slice(start).trim();
+  if (tail.length > 0) arms.push(tail);
+  return arms;
+}
+
+/** `Pick<Env, "A"> & { extra?: number }` → `Env`. Drops anonymous object-type
+ *  literals when all remaining named arms reduce to one concrete type; keeps
+ *  multi-type intersections like `A & B` intact. */
+function stripObjectIntersection(text: string): { rawType: string; unwrappedPath: boolean } {
+  const arms = splitTopLevelAmpersands(text);
+  if (arms.length <= 1) return { rawType: text, unwrappedPath: false };
+  const namedArms = arms.filter((arm) => !(arm.startsWith('{') && arm.endsWith('}')));
+  if (namedArms.length === 0) return { rawType: text, unwrappedPath: false };
+
+  let agreed: string | null = null;
+  let unwrappedPath = false;
+  for (const arm of namedArms) {
+    const meta = normalizeBindingTypeWithMeta(arm);
+    if (UNINFORMATIVE_TYPES.has(meta.rawType)) return { rawType: text, unwrappedPath: false };
+    if (meta.unwrappedPath) unwrappedPath = true;
+    if (agreed === null) {
+      agreed = meta.rawType;
+    } else if (agreed !== meta.rawType) {
+      return { rawType: text, unwrappedPath: false };
+    }
+  }
+  return agreed !== null
+    ? { rawType: agreed, unwrappedPath }
+    : { rawType: text, unwrappedPath: false };
 }
 
 const SINGLE_ARG_TRANSPARENT_WRAPPERS = new Set([

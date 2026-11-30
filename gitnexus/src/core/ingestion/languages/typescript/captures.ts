@@ -27,6 +27,7 @@
  */
 
 import { recordCommonJsModuleKind, recordConditionalEsmExports } from './module-kind.js';
+import { tsAliasTarget } from './ts-alias-target.js';
 import { enumConstants, type EnumValues } from './enum-arguments.js';
 import { argumentEvidence, callRangeKey, type CallEvidence } from './argument-evidence.js';
 import type { Capture, CaptureMatch } from 'gitnexus-shared';
@@ -446,89 +447,6 @@ function findSelfOrAncestorOfTypes(
     current = current.parent;
   }
   return null;
-}
-
-/** Utility types that keep the members of their FIRST type argument (a subset
- *  or a modifier of them), so a call through the alias is a call on that type. */
-const MEMBER_PRESERVING_UTILITIES = new Set([
-  'Pick',
-  'Omit',
-  'Partial',
-  'Readonly',
-  'Required',
-  'DurableObjectStub',
-]);
-
-/** Convert `Base["prop"]["method"]` to `"Base.prop.method"`, or null. */
-function lookupTypeToPath(node: SyntaxNode): string | null {
-  const parts: string[] = [];
-  let cur: SyntaxNode | null = node;
-  while (cur !== null && cur.type === 'lookup_type') {
-    const idxNode = cur.namedChild(1);
-    const baseNode = cur.namedChild(0);
-    if (idxNode === null || baseNode === null) return null;
-    const rawProp = idxNode.text.trim();
-    const unquoted =
-      (rawProp.startsWith('"') && rawProp.endsWith('"')) ||
-      (rawProp.startsWith("'") && rawProp.endsWith("'"))
-        ? rawProp.slice(1, -1)
-        : null;
-    if (unquoted === null || !/^[A-Za-z_$][\w$]*$/.test(unquoted)) return null;
-    parts.unshift(unquoted);
-    cur = baseNode;
-  }
-  if (cur === null) return null;
-  if (cur.type === 'type_identifier' || cur.type === 'identifier') {
-    parts.unshift(cur.text);
-    return parts.join('.');
-  }
-  return null;
-}
-
-/** Resolve `ReturnType<typeof expr>` or `ReturnType<Base["prop"]["get"]>` to `"expr()"` / `"Base.prop.get()"`. */
-function tsReturnTypeAliasTarget(value: SyntaxNode): string | null {
-  const args =
-    value.childForFieldName('type_arguments') ??
-    value.namedChildren.find((c) => c.type === 'type_arguments') ??
-    null;
-  const first = args?.namedChildren[0];
-  if (first === undefined) return null;
-  if (first.type === 'type_query') {
-    const expr = first.firstNamedChild;
-    if (expr !== null && /^[A-Za-z_$][\w$.]*$/.test(expr.text)) return `${expr.text}()`;
-    return null;
-  }
-  if (first.type === 'lookup_type') {
-    const path = lookupTypeToPath(first);
-    return path !== null ? `${path}()` : null;
-  }
-  return null;
-}
-
-/** The type an alias's value names, when it names exactly one: a bare
- *  `type_identifier`, the first argument of a member-preserving utility
- *  (including `DurableObjectStub<T>`), a `lookup_type`, or `ReturnType<...>`. */
-function tsAliasTarget(value: SyntaxNode | null): { node: SyntaxNode; text: string } | undefined {
-  if (value === null) return undefined;
-  if (value.type === 'type_identifier') return { node: value, text: value.text };
-  if (value.type === 'lookup_type') {
-    const path = lookupTypeToPath(value);
-    return path !== null ? { node: value, text: path } : undefined;
-  }
-  if (value.type !== 'generic_type') return undefined;
-  const name = value.childForFieldName('name');
-  if (name === null) return undefined;
-  if (name.text === 'ReturnType') {
-    const ret = tsReturnTypeAliasTarget(value);
-    return ret !== null ? { node: value, text: ret } : undefined;
-  }
-  if (!MEMBER_PRESERVING_UTILITIES.has(name.text)) return undefined;
-  const args =
-    value.childForFieldName('type_arguments') ??
-    value.namedChildren.find((c) => c.type === 'type_arguments') ??
-    null;
-  const first = args?.namedChildren[0];
-  return first !== undefined ? tsAliasTarget(first) : undefined;
 }
 
 export function emitTsScopeCaptures(
@@ -1389,11 +1307,8 @@ function findEnclosingParamTypeName(startNode: SyntaxNode, paramName: string): s
           const typeAnn = p.childForFieldName('type');
           const inner = typeAnn?.firstNamedChild;
           if (inner === undefined || inner === null) continue;
-          if (inner.type === 'type_identifier') return inner.text;
-          if (inner.type === 'generic_type') {
-            const target = tsAliasTarget(inner);
-            if (target !== undefined) return target.text;
-          }
+          const target = tsAliasTarget(inner);
+          if (target !== undefined) return target.text;
         }
       }
     }

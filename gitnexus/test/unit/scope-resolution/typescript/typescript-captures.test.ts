@@ -1078,4 +1078,42 @@ function d(s: ReturnType<typeof env.VAULT.get>) {}
     const alias = matches.find((m) => m['@declaration.type_alias'] !== undefined);
     expect(alias?.['@declaration.field-type']?.text).toBe('Env.LEDGER.get()');
   });
+
+  it('unwraps single-type Pick & { extra } intersections and inline this: Pick<T, ...> while preserving A & B', () => {
+    const fieldTypes = emitTsScopeCaptures(
+      `type Host = Pick<Vault, 'save'> & { extra?: number };
+type Mixed = A & B;
+type LitOnly = { a: string } & { b: number };`,
+      'alias-intersect.ts',
+    )
+      .filter((m) => m['@declaration.type_alias'] !== undefined)
+      .map((m) => [m['@declaration.name']?.text, m['@declaration.field-type']?.text]);
+    expect(fieldTypes).toEqual([
+      ['Host', 'Vault'],
+      ['Mixed', undefined],
+      ['LitOnly', undefined],
+    ]);
+
+    const thisTypes = emitTsScopeCaptures(
+      `function inlinePick(this: Pick<Vault, 'save'>) { return this.save(); }
+function inlineIntersect(this: Pick<Vault, 'save'> & { extra?: number }) { return this.save(); }`,
+      'inline-this.ts',
+    )
+      .filter((m) => m['@type-binding.this'] !== undefined)
+      .map((m) => m['@type-binding.type']?.text);
+    expect(thisTypes).toEqual(['Vault', 'Vault']);
+
+    const paramBindings = emitTsScopeCaptures(
+      `function g(env: Pick<Env, 'VAULT'> & { OTHER?: string }) {}
+function h(mixed: A & B) {}`,
+      'param-intersect.ts',
+    )
+      .map((m) => interpretTsTypeBinding(m))
+      .filter((x): x is NonNullable<typeof x> => x !== null)
+      .map((x) => [x.boundName, x.rawTypeName]);
+    expect(paramBindings).toContainEqual(['env', 'Env']);
+    expect(paramBindings).toContainEqual(['mixed', 'A & B']);
+    expect(paramBindings).not.toContainEqual(['mixed', 'A']);
+    expect(paramBindings).not.toContainEqual(['mixed', 'B']);
+  });
 });

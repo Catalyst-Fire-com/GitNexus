@@ -748,6 +748,11 @@ ${['function_signature', 'method_signature', 'abstract_method_signature']
   type: (type_annotation
     (lookup_type) @type-binding.type)) @type-binding.parameter
 
+(required_parameter
+  pattern: (identifier) @type-binding.name
+  type: (type_annotation
+    (intersection_type) @type-binding.type)) @type-binding.parameter
+
 ;; Type bindings — parameter properties:
 ;;   \`constructor(public address: Address)\` — each parameter with an
 ;;   accessibility modifier is ALSO a class field. We emit a second
@@ -822,6 +827,11 @@ ${['function_signature', 'method_signature', 'abstract_method_signature']
   pattern: (identifier) @type-binding.name
   type: (type_annotation
     (readonly_type) @type-binding.type)) @type-binding.parameter
+
+(optional_parameter
+  pattern: (identifier) @type-binding.name
+  type: (type_annotation
+    (intersection_type) @type-binding.type)) @type-binding.parameter
 
 ;; Type bindings — variable annotations: \`let u: User = ...\` / \`const u: User\`.
 (variable_declarator

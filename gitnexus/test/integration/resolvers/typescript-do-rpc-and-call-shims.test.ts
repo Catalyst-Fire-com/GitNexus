@@ -49,7 +49,11 @@ export function ledgerOf(env: { LEDGER?: Env["LEDGER"] }, id: string): LedgerStu
 export function stopPull(this: Vault, why: string) { return why; }
 export async function asyncSync(this: Vault, count: number): Promise<number> { return count; }
 `,
-      'src/tree-impl.ts': `export type TreeHost = { home(): string };
+      'src/tree-impl.ts': `import type { Vault } from "./vault";
+export type TreeHost = { home(): string };
+export type IntersectHost = Pick<Vault, "emailFacts"> & { extra?: number };
+export function runIntersectHost(this: IntersectHost) { return this.emailFacts(); }
+export function runInlineThisPick(this: Pick<Vault, "returnFacts">) { return this.returnFacts(); }
 export function checkLine(this: TreeHost, line: string) { return this.home() + line; }
 export async function checkLineAsync(this: TreeHost, line: string): Promise<string> { return line; }
 `,
@@ -137,6 +141,10 @@ export function handleWorker(env: Env, id: string) {
   ov.emailFacts();
   vaultOf(env, id).findingSetAside("rule1");
 }
+
+export function workflowHost(env: Pick<Env, "VAULT"> & { OTHER?: string }, id: string) {
+  return env.VAULT.get(id).explore();
+}
 `,
     });
     result = await runPipelineFromRepo(repoDir, () => {});
@@ -183,5 +191,11 @@ export function handleWorker(env: Env, id: string) {
     expect(hasCall('exploreTool', 'explore', 'vault.ts')).toBe(true);
     expect(hasCall('lookupTool', 'datesAfterChecks', 'vault.ts')).toBe(true);
     expect(hasCall('createMcp', 'noteSubscriber', 'vault.ts')).toBe(true);
+  });
+
+  it('resolves intersection host types, inline this: Pick<T, ...>, and intersection parameter annotations', () => {
+    expect(hasCall('runIntersectHost', 'emailFacts', 'vault.ts')).toBe(true);
+    expect(hasCall('runInlineThisPick', 'returnFacts', 'vault.ts')).toBe(true);
+    expect(hasCall('workflowHost', 'explore', 'vault.ts')).toBe(true);
   });
 });

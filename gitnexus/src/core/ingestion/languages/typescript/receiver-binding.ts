@@ -46,6 +46,7 @@
 
 import type { Capture, CaptureMatch } from 'gitnexus-shared';
 import { nodeToCapture, syntheticCapture, type SyntaxNode } from '../../utils/ast-helpers.js';
+import { tsAliasTarget } from './ts-alias-target.js';
 
 /** Node types that define a TypeScript "type with instance members". */
 const TYPE_DECL_NODE_TYPES = new Set([
@@ -229,5 +230,5 @@ function explicitThisType(fnNode: SyntaxNode): string | null {
   if (pattern === null || pattern.type !== 'this') return null;
   const annotation = first.childForFieldName('type');
   const named = annotation?.namedChildren[0];
-  return named !== undefined && named.type === 'type_identifier' ? named.text : null;
+  return named !== undefined ? (tsAliasTarget(named)?.text ?? null) : null;
 }
