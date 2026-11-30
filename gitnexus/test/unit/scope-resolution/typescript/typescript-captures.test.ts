@@ -1116,4 +1116,15 @@ function h(mixed: A & B) {}`,
     expect(paramBindings).not.toContainEqual(['mixed', 'A']);
     expect(paramBindings).not.toContainEqual(['mixed', 'B']);
   });
+
+  it('unwraps member-preserving utility wrappers in extends / implements heritage clauses', () => {
+    const bases = emitTsScopeCaptures(
+      `class DirVaultIndex implements Pick<VaultIndex, 'a'> {}
+interface Sub extends Omit<Base, 'b'> {}`,
+      'heritage-utility.ts',
+    )
+      .filter((m) => m['@reference.inherits'] !== undefined)
+      .map((m) => m['@reference.name']?.text);
+    expect(bases.sort()).toEqual(['Base', 'VaultIndex']);
+  });
 });

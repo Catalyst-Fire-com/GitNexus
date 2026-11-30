@@ -27,7 +27,7 @@
  */
 
 import { recordCommonJsModuleKind, recordConditionalEsmExports } from './module-kind.js';
-import { tsAliasTarget } from './ts-alias-target.js';
+import { MEMBER_PRESERVING_UTILITIES, tsAliasTarget } from './ts-alias-target.js';
 import { enumConstants, type EnumValues } from './enum-arguments.js';
 import { argumentEvidence, callRangeKey, type CallEvidence } from './argument-evidence.js';
 import type { Capture, CaptureMatch } from 'gitnexus-shared';
@@ -1262,9 +1262,15 @@ function terminalTsTypeNameNode(node: SyntaxNode): SyntaxNode | null {
     case 'property_identifier':
       return node;
     case 'generic_type': {
-      // generic_type has a `name:` field (type_identifier / nested_type_identifier);
-      // recurse to strip the type_arguments and reach the bare base identifier.
       const name = node.childForFieldName('name') ?? node.firstNamedChild;
+      if (name !== null && MEMBER_PRESERVING_UTILITIES.has(name.text)) {
+        const args =
+          node.childForFieldName('type_arguments') ??
+          node.namedChildren.find((c) => c.type === 'type_arguments') ??
+          null;
+        const first = args?.namedChildren[0];
+        if (first !== undefined) return terminalTsTypeNameNode(first);
+      }
       return name === null ? null : terminalTsTypeNameNode(name);
     }
     case 'nested_type_identifier':
