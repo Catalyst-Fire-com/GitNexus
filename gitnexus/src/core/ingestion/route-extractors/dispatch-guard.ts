@@ -840,6 +840,7 @@ interface GuardRoute {
   readonly url: string;
   readonly verb: string | null;
   readonly handlerName: string | undefined;
+  readonly fallbackHandlerName?: string;
   readonly isDelegate?: boolean;
   readonly line: number;
 }
@@ -902,7 +903,21 @@ export function extractDispatchGuardRoutes(
     source: DISPATCH_GUARD_SOURCE,
     lineNumber: route.line + lineOffset,
     ...(route.handlerName ? { handlerName: route.handlerName } : {}),
+    ...(route.fallbackHandlerName ? { fallbackHandlerName: route.fallbackHandlerName } : {}),
   }));
+}
+
+function delegateAttribution(
+  node: SyntaxNode,
+  delegate: string | undefined,
+): Pick<GuardRoute, 'handlerName' | 'fallbackHandlerName' | 'isDelegate'> {
+  const enclosing = enclosingHandlerName(node);
+  if (!delegate) return { handlerName: enclosing };
+  return {
+    handlerName: delegate,
+    isDelegate: true,
+    ...(enclosing && enclosing !== delegate ? { fallbackHandlerName: enclosing } : {}),
+  };
 }
 
 function collectFromComparison(
@@ -933,8 +948,7 @@ function collectFromComparison(
     const delegate = consequenceHandlerName(node, declaredHandlers);
     pushPerVerb(out, verbs, {
       url: value,
-      handlerName: delegate ?? enclosingHandlerName(node),
-      ...(delegate ? { isDelegate: true } : {}),
+      ...delegateAttribution(node, delegate),
       line: node.startPosition.row + 1,
     });
     return;
@@ -997,8 +1011,7 @@ function collectFromSwitch(
     const delegate = switchArmHandlerName(arm, declaredHandlers);
     pushPerVerb(out, verbs, {
       url: value,
-      handlerName: delegate ?? enclosingHandlerName(arm),
-      ...(delegate ? { isDelegate: true } : {}),
+      ...delegateAttribution(arm, delegate),
       line: arm.startPosition.row + 1,
     });
   }

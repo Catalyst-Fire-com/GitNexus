@@ -77,6 +77,7 @@ import {
 import { classifyContentLanguages } from '../content-language-classification.js';
 import { SCOPE_RESOLVERS } from '../scope-resolution/pipeline/registry.js';
 import { DATA_ROUTE_TABLE_SOURCE } from '../route-extractors/data-route-table.js';
+import { DISPATCH_GUARD_SOURCE } from '../route-extractors/dispatch-guard.js';
 import type Parser from 'tree-sitter';
 import {
   createWorkerPool,
@@ -1895,14 +1896,16 @@ export async function runChunkedParseAndResolve(
     'parse-impl-return',
     `exportedTypeMap=${exportedTypeMap.size} parsedFiles=${allParsedFiles.length} nodes=${graph.nodeCount}`,
   );
-  // Route files whose handlers resolve through imports: data route tables, and
-  // routes of a language that resolves its own handlers (`resolveRouteHandler`).
-  // Both need the file's parsed imports and its language's resolution config.
+  // Route files whose handlers resolve through imports: data route tables,
+  // dispatch-guard routes calling imported handlers, and routes of a language
+  // that resolves its own handlers (`resolveRouteHandler`). All need the file's
+  // parsed imports and its language's resolution config.
   const dataRouteFilePaths = new Set(
     allDecoratorRoutes
       .filter(
         (route) =>
           route.source === DATA_ROUTE_TABLE_SOURCE ||
+          route.source === DISPATCH_GUARD_SOURCE ||
           getProviderForFile(route.filePath)?.resolveRouteHandler !== undefined,
       )
       .map((route) => route.filePath),

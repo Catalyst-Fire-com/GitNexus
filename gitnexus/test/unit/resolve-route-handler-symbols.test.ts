@@ -19,6 +19,7 @@ import { routeNodeKey } from '../../src/core/ingestion/route-extractors/route-pa
 import type { ExtractedDecoratorRoute } from '../../src/core/ingestion/workers/parse-worker.js';
 import type { ExtractedRoute } from '../../src/core/ingestion/route-extractors/laravel.js';
 import { DATA_ROUTE_TABLE_SOURCE } from '../../src/core/ingestion/route-extractors/data-route-table.js';
+import { DISPATCH_GUARD_SOURCE } from '../../src/core/ingestion/route-extractors/dispatch-guard.js';
 
 const FILE = 'src/OrderController.java';
 
@@ -881,5 +882,83 @@ describe('resolveRouteHandlerSymbols — provider-owned handler resolution', () 
     });
 
     expect(out.get(routeNodeKey('GET', '/orders'))).toBe('method:OrderController.list');
+  });
+
+  it('resolves imported dispatch-guard handlers cross-file and falls back to enclosing handler when unresolvable', () => {
+    const model = createSemanticModel();
+    model.symbols.add(
+      'af/src/worker.ts',
+      'routeRequest',
+      'Function:af/src/worker.ts:routeRequest',
+      'Function',
+    );
+    model.symbols.add(
+      'af/src/card-drawn.ts',
+      'cardDrawn',
+      'Function:af/src/card-drawn.ts:cardDrawn',
+      'Function',
+    );
+    model.symbols.add(
+      'af/src/unexported.ts',
+      'secretHandler',
+      'Function:af/src/unexported.ts:secretHandler',
+      'Function',
+    );
+
+    const out = resolveRouteHandlerSymbols(
+      model,
+      [],
+      [
+        decoratorRoute({
+          filePath: 'af/src/worker.ts',
+          routePath: '/api/card-drawn',
+          httpMethod: '',
+          source: DISPATCH_GUARD_SOURCE,
+          handlerName: 'cardDrawn',
+          fallbackHandlerName: 'routeRequest',
+        }),
+        decoratorRoute({
+          filePath: 'af/src/worker.ts',
+          routePath: '/api/secret',
+          httpMethod: '',
+          source: DISPATCH_GUARD_SOURCE,
+          handlerName: 'secretHandler',
+          fallbackHandlerName: 'routeRequest',
+        }),
+      ],
+      {
+        files: [
+          {
+            filePath: 'af/src/worker.ts',
+            localDefs: [],
+            parsedImports: [
+              {
+                kind: 'named',
+                localName: 'cardDrawn',
+                importedName: 'cardDrawn',
+                targetRaw: './card-drawn',
+              },
+              {
+                kind: 'named',
+                localName: 'secretHandler',
+                importedName: 'secretHandler',
+                targetRaw: './unexported',
+              },
+            ],
+          },
+        ],
+        resolveImportTarget: (parsedImport) => {
+          if (parsedImport.targetRaw === './card-drawn') return 'af/src/card-drawn.ts';
+          if (parsedImport.targetRaw === './unexported') return 'af/src/unexported.ts';
+          return null;
+        },
+        isExportedSymbol: (id) => id === 'Function:af/src/card-drawn.ts:cardDrawn',
+      },
+    );
+
+    expect(out.get(routeNodeKey('', '/api/card-drawn'))).toBe(
+      'Function:af/src/card-drawn.ts:cardDrawn',
+    );
+    expect(out.get(routeNodeKey('', '/api/secret'))).toBe('Function:af/src/worker.ts:routeRequest');
   });
 });

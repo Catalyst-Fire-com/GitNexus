@@ -354,6 +354,12 @@ export interface ExtractedDecoratorRoute {
    */
   handlerName?: string;
   /**
+   * Enclosing dispatcher function name when {@link handlerName} was overridden
+   * by a delegated callee in a dispatch guard, used as a fail-open fallback if
+   * cross-file resolution of the delegate target does not land.
+   */
+  fallbackHandlerName?: string;
+  /**
    * File that declares {@link handlerName}, when it is not the route's own
    * file: a NestJS controller serves, under its own prefix, the handlers of a
    * base class another file declares. The route stays in `filePath`, the file

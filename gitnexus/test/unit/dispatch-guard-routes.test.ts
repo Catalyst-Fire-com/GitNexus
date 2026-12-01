@@ -1179,11 +1179,15 @@ describe('dispatch-guard route extraction', () => {
         }
       `;
       const routes = extractDispatchGuardRoutes(tsParser.parse(workerCode), 'af/src/worker.ts');
-      const byUrl = new Map(routes.map((r) => [r.routePath, r.handlerName]));
-      expect(byUrl.get('/api/card-drawn')).toBe('cardDrawn');
-      expect(byUrl.get('/api/feedback')).toBe('handleAppFeedback');
-      expect(byUrl.get('/api/me')).toBe('handleMe');
-      expect(byUrl.get('/api/version')).toBe('routeRequest');
+      const byUrl = new Map(routes.map((r) => [r.routePath, r]));
+      expect(byUrl.get('/api/card-drawn')?.handlerName).toBe('cardDrawn');
+      expect(byUrl.get('/api/card-drawn')?.fallbackHandlerName).toBe('routeRequest');
+      expect(byUrl.get('/api/feedback')?.handlerName).toBe('handleAppFeedback');
+      expect(byUrl.get('/api/feedback')?.fallbackHandlerName).toBe('routeRequest');
+      expect(byUrl.get('/api/me')?.handlerName).toBe('handleMe');
+      expect(byUrl.get('/api/me')?.fallbackHandlerName).toBe('routeRequest');
+      expect(byUrl.get('/api/version')?.handlerName).toBe('routeRequest');
+      expect(byUrl.get('/api/version')?.fallbackHandlerName).toBeUndefined();
     });
   });
 });

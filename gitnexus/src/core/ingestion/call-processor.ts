@@ -666,7 +666,13 @@ export function resolveRouteHandlerSymbols(
       dr.source === DISPATCH_GUARD_SOURCE &&
       dr.handlerFilePath === undefined
     ) {
-      return resolveDataRouteHandler(dr.filePath, dr.handlerName);
+      const resolved = resolveDataRouteHandler(dr.filePath, dr.handlerName);
+      if (resolved !== undefined) return resolved;
+      if (dr.fallbackHandlerName) {
+        const fallbackDefs = model.symbols.lookupExactAll(dr.filePath, dr.fallbackHandlerName);
+        if (fallbackDefs.length === 1) return fallbackDefs[0]?.nodeId;
+      }
+      return undefined;
     }
     if (defs.length === 0) return undefined;
     return dr.handlerRange === undefined ? undefined : declaredAt(defs, dr.handlerRange);
