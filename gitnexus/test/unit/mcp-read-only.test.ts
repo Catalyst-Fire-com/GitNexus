@@ -510,4 +510,21 @@ describe('MCP read-only mode', () => {
       /GITNEXUS_MCP_READ_ONLY must be 0 or 1/i,
     );
   });
+
+  it('filters listed and callable tools when GITNEXUS_MCP_TOOLS is set', async () => {
+    enableReadOnly();
+    vi.stubEnv('GITNEXUS_MCP_TOOLS', 'query,context,impact,trace');
+    const session = await connect();
+    try {
+      const { tools } = await session.client.listTools();
+      expect(tools.map((t) => t.name)).toEqual(['query', 'context', 'impact', 'trace']);
+      const rejected = await session.client.callTool({
+        name: 'cypher',
+        arguments: { query: 'RETURN 1' },
+      });
+      expect(JSON.stringify(rejected)).toContain('GITNEXUS_MCP_TOOLS');
+    } finally {
+      await session.close();
+    }
+  });
 });

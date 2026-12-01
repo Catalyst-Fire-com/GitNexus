@@ -307,7 +307,7 @@ describe('BM25 search', () => {
         expect(cypher.toUpperCase()).not.toMatch(/\bDELETE\b/);
         expect(cypher.toUpperCase()).not.toMatch(/\bSET\b/);
         expect(cypher.toUpperCase()).not.toMatch(/\bREMOVE\b/);
-        expect(call[2]).toEqual({ query: userQuery });
+        expect(call[2]).toEqual({ query: `${userQuery} browser` });
       }
     });
 
@@ -814,4 +814,26 @@ describe('FTS index completeness', () => {
       expect(mockExecuteParameterized).not.toHaveBeenCalled();
     });
   }
+});
+
+describe('expandIdentifierTokensForFts', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+  });
+
+  it('expands compound identifiers in query text while preserving plain queries', async () => {
+    const { expandIdentifierTokensForFts } = await import('../../src/core/lbug/csv-generator.js');
+    expect(expandIdentifierTokensForFts('plain search')).toBe('plain search');
+    expect(expandIdentifierTokensForFts('findPeople find.idx words')).toBe(
+      'findPeople find.idx words find people idx',
+    );
+    expect(expandIdentifierTokensForFts('with_point_view')).toBe('with_point_view with point view');
+
+    const { queryFTS } = await import('../../src/core/lbug/lbug-adapter.js');
+    vi.mocked(queryFTS).mockResolvedValue([]);
+    await searchFTSFromLbug('findPeopleByWords');
+    for (const call of vi.mocked(queryFTS).mock.calls) {
+      expect(call[2]).toBe('findPeopleByWords find people by words');
+    }
+  });
 });

@@ -208,6 +208,15 @@ export function createMCPServer(
   } = {},
 ): Server {
   const readOnly = resolveMcpReadOnlyMode();
+  const rawMcpTools = process.env.GITNEXUS_MCP_TOOLS?.trim();
+  const allowedMcpTools = rawMcpTools
+    ? new Set(
+        rawMcpTools
+          .split(',')
+          .map((t) => t.trim())
+          .filter(Boolean),
+      )
+    : null;
   const refreshEnabled = options.refreshIndex === true && !readOnly;
   if (!options.repositoryPolicy && mcpRepositoryPolicyConfigured()) {
     throw new Error('Configured MCP repository policy must be validated before server creation.');
@@ -302,6 +311,7 @@ export function createMCPServer(
         .filter(
           (tool) =>
             (!readOnly || MCP_READ_ONLY_TOOLS.has(tool.name)) &&
+            (!allowedMcpTools || allowedMcpTools.has(tool.name)) &&
             repositoryPolicy.toolAllowed(tool.name),
         )
         .map((tool) => repositoryPolicy.toolForMcp(toolForReadOnlyMcp(tool, readOnly)))
@@ -330,6 +340,9 @@ export function createMCPServer(
 
     try {
       const typedArgs = args as Record<string, unknown> | undefined;
+      if (allowedMcpTools && !allowedMcpTools.has(name)) {
+        throw new Error(`Tool "${name}" is disabled by GITNEXUS_MCP_TOOLS.`);
+      }
       assertMcpReadOnlyToolCall(name, typedArgs, readOnly);
       assertMcpRefreshToolCall(name, refreshEnabled);
       const schemaSource = schemaSourceToolName(name);

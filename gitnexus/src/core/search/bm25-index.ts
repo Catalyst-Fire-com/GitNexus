@@ -25,7 +25,7 @@ import {
   assertIdentityFields,
   rethrowSymbolIdentityError,
 } from '../lbug/query-result-integrity.js';
-import { normalizeFtsText } from '../lbug/csv-generator.js';
+import { expandIdentifierTokensForFts, normalizeFtsText } from '../lbug/csv-generator.js';
 import { getExtensionCapabilities } from '../lbug/extension-loader.js';
 import { redactPaths } from './fts-indexes.js';
 import { FTS_INDEXES } from './fts-schema.js';
@@ -150,11 +150,12 @@ export const searchFTSFromLbug = async (
   // by the length cap. Segmentation itself is skipped for pathologically
   // long queries (see MAX_CJK_SEGMENTATION_QUERY_LENGTH) — the query still
   // searches correctly, just without CJK sub-phrase segmentation.
-  const searchQuery = normalizeFtsText(
+  const normalizedQuery = normalizeFtsText(
     query.length <= MAX_CJK_SEGMENTATION_QUERY_LENGTH
       ? applyCjkSegmentationIfEnabled(query)
       : query,
   );
+  const searchQuery = expandIdentifierTokensForFts(normalizedQuery);
   const resultsByIndex: any[][] = [];
   let queriesSucceeded = 0;
   let allTablesEmpty = false;

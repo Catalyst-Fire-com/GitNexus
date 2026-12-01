@@ -517,6 +517,17 @@ const findEntryPoints = (
   maxEntryPointCandidates: number = DEFAULT_CONFIG.maxEntryPointCandidates,
 ): string[] => {
   const symbolTypes = new Set<NodeLabel>(['Function', 'Method']);
+  const handledEntryIds = new Set<string>();
+  graph.forEachRelationshipFields((sourceId, _targetId, type) => {
+    if (type === 'HANDLES_ROUTE' || type === 'HANDLES_TOOL') {
+      handledEntryIds.add(sourceId);
+    }
+  });
+  for (const node of graph.iterNodes()) {
+    if (node.label === 'Route' && node.properties.handlerSymbolId) {
+      handledEntryIds.add(String(node.properties.handlerSymbolId));
+    }
+  }
   const entryPointCandidates: {
     id: string;
     score: number;
@@ -552,6 +563,10 @@ const findEntryPoints = (
     if (astFrameworkMultiplier > 1.0) {
       score *= astFrameworkMultiplier;
       reasons.push(`framework-ast:${node.properties.astFrameworkReason || 'decorator'}`);
+    }
+    if (handledEntryIds.has(node.id)) {
+      score = Math.max(score, 1.0) * 3.0;
+      reasons.push('handles-route-or-tool');
     }
 
     if (score > 0) {

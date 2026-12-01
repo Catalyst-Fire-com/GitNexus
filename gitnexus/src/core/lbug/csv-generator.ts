@@ -280,21 +280,94 @@ class FileContentCache {
  */
 export const normalizeFtsText = (text: string): string => text.replace(/[\r\n\t]+/g, ' ');
 
+/** Extract lowercase subwords from compound identifiers (camelCase, snake_case, kebab-case, dotted). */
+export const extractSplitIdentifierTokens = (text: string, maxTokens = 48): string[] => {
+  if (!text) return [];
+  const out: string[] = [];
+  const seen = new Set<string>();
+  const matches = text.match(/[A-Za-z0-9_.-]{3,}/g);
+  if (!matches) return out;
+  for (const tok of matches) {
+    const parts = tok
+      .replace(/([a-z0-9])([A-Z])/g, '$1 $2')
+      .replace(/([A-Z]+)([A-Z][a-z])/g, '$1 $2')
+      .split(/[^A-Za-z0-9]+/)
+      .map((p) => p.toLowerCase())
+      .filter((p) => p.length >= 2 && /[a-z]/.test(p));
+    if (parts.length < 2) continue;
+    for (const part of parts) {
+      if (seen.has(part)) continue;
+      seen.add(part);
+      out.push(part);
+      if (out.length >= maxTokens) return out;
+    }
+  }
+  return out;
+};
+
+/**
+ * Append unique compound-identifier subwords (without breaking literal query
+ * parity when no compound identifiers exist).
+ */
+export const expandIdentifierTokensForFts = (text: string): string => {
+  if (!text) return text;
+  const standalone = new Set(
+    text
+      .split(/\s+/)
+      .filter((tok) => /^[A-Za-z0-9]+$/.test(tok))
+      .map((tok) => tok.toLowerCase()),
+  );
+  const extra: string[] = [];
+  for (const sub of extractSplitIdentifierTokens(text)) {
+    if (!standalone.has(sub)) {
+      standalone.add(sub);
+      extra.push(sub);
+    }
+  }
+  return extra.length ? `${text} ${extra.join(' ')}` : text;
+};
+
 /**
  * Composes both FTS-text transforms for the `description` column — one place for
- * the six emission sites below to call, instead of repeating the composition.
+ * the emission sites below to call, instead of repeating the composition.
  *
- * Binary-looking descriptions are dropped rather than transformed (#2889). The
- * `content` column has always been gated on {@link isBinaryContent} inside
- * {@link extractContent}; `description` never was, so a symbol whose "doc
- * comment" is really a slice of an embedded binary payload had that payload
- * copied verbatim into an FTS-indexed column. Dropping it here rather than at
- * each of the six call sites keeps the gate in the same place as the transforms
- * it guards. Empty string, not a sentinel: unlike `content`, a description has
- * no reader that needs to be told why it is missing.
+ * Binary-looking descriptions are dropped rather than transformed (#2889).
  */
-const formatFtsDescription = (description: string): string =>
-  isBinaryContent(description) ? '' : normalizeFtsText(applyCjkSegmentationIfEnabled(description));
+const formatFtsDescription = (
+  description: string,
+  symbolName?: string,
+  filePath?: string,
+  content?: string,
+): string => {
+  const base = isBinaryContent(description) ? '' : description;
+  if (!symbolName && !filePath && !content) {
+    return normalizeFtsText(applyCjkSegmentationIfEnabled(base));
+  }
+  const seen = new Set(
+    base
+      .split(/\s+/)
+      .filter((tok) => /^[A-Za-z0-9]+$/.test(tok))
+      .map((tok) => tok.toLowerCase()),
+  );
+  const extra: string[] = [];
+  const appendFrom = (raw?: string) => {
+    if (!raw || extra.length >= 48) return;
+    for (const sub of extractSplitIdentifierTokens(raw)) {
+      if (seen.has(sub)) continue;
+      seen.add(sub);
+      extra.push(sub);
+      if (extra.length >= 48) break;
+    }
+  };
+  appendFrom(symbolName);
+  if (filePath) {
+    const stem = path.posix.basename(filePath.replace(/\\/g, '/')).replace(/\.[^.]+$/, '');
+    appendFrom(stem);
+  }
+  appendFrom(content);
+  const combined = extra.length ? (base ? `${base} ${extra.join(' ')}` : extra.join(' ')) : base;
+  return normalizeFtsText(applyCjkSegmentationIfEnabled(combined));
+};
 
 // Labels that get exact source-span content (no ±2 window). Single source of
 // truth in `symbol-labels.ts` — see there for why the exactness depends on the
@@ -723,7 +796,14 @@ export const streamAllCSVsToDisk = async (
               escapeCSVNumber(node.properties.endLine, -1),
               node.properties.isExported ? 'true' : 'false',
               escapeCSVField(content),
-              escapeCSVField(formatFtsDescription(node.properties.description || '')),
+              escapeCSVField(
+                formatFtsDescription(
+                  node.properties.description || '',
+                  node.properties.name || '',
+                  node.properties.filePath || '',
+                  content,
+                ),
+              ),
               escapeCSVNumber(node.properties.parameterCount, 0),
               escapeCSVField(node.properties.returnType || ''),
             ].join(','),
@@ -843,7 +923,14 @@ export const streamAllCSVsToDisk = async (
               escapeCSVNumber(node.properties.endLine, -1),
               node.properties.isExported ? 'true' : 'false',
               escapeCSVField(content),
-              escapeCSVField(formatFtsDescription(node.properties.description || '')),
+              escapeCSVField(
+                formatFtsDescription(
+                  node.properties.description || '',
+                  node.properties.name || '',
+                  node.properties.filePath || '',
+                  content,
+                ),
+              ),
             ];
             if (node.label === 'Class') {
               row.push(escapeCSVField(formatCSVStringArray(node.properties.frameworkAnnotations)));
@@ -864,7 +951,14 @@ export const streamAllCSVsToDisk = async (
                   escapeCSVNumber(node.properties.startLine, -1),
                   escapeCSVNumber(node.properties.endLine, -1),
                   escapeCSVField(content),
-                  escapeCSVField(formatFtsDescription(node.properties.description || '')),
+                  escapeCSVField(
+                    formatFtsDescription(
+                      node.properties.description || '',
+                      node.properties.name || '',
+                      node.properties.filePath || '',
+                      content,
+                    ),
+                  ),
                   ...(node.label === 'Property'
                     ? [
                         escapeCSVField(node.properties.declaredType || ''),
