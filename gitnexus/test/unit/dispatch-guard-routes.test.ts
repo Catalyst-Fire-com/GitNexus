@@ -1133,5 +1133,31 @@ describe('dispatch-guard route extraction', () => {
       expect(extract(serverCode, 'scripts/test-fetch-api-reference.mjs')).toEqual([]);
       expect(extract(serverCode, 'test/server.test.js')).toEqual([]);
     });
+
+    it('attributes a route to its direct delegate call in an if/switch branch', () => {
+      const workerCode = `
+        async function handlePersonScreen(request, env, url, ctx) { return Response.json({ ok: true }); }
+        async function handleMe(request, env) { return Response.json({ ok: true }); }
+        const handleHealth = (request) => Response.json({ ok: true });
+        export default {
+          async fetch(request, env, ctx) {
+            const url = new URL(request.url);
+            const pathname = url.pathname;
+            if (pathname === '/api/person-screen' && request.method === 'GET') return handlePersonScreen(request, env, url, ctx);
+            if (pathname === '/api/me') { return await handleMe(request, env); }
+            if (pathname === '/api/inline') return Response.json({ ok: true });
+            switch (pathname) {
+              case '/api/health': return handleHealth(request);
+            }
+          }
+        };
+      `;
+      const routes = extract(workerCode, 'af/src/worker.ts');
+      const byUrl = new Map(routes.map((r) => [r.routePath, r.handlerName]));
+      expect(byUrl.get('/api/person-screen')).toBe('handlePersonScreen');
+      expect(byUrl.get('/api/me')).toBe('handleMe');
+      expect(byUrl.get('/api/inline')).toBe('fetch');
+      expect(byUrl.get('/api/health')).toBe('handleHealth');
+    });
   });
 });

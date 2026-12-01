@@ -545,8 +545,116 @@ function verbsFromTernary(node: SyntaxNode, negated: boolean): readonly string[]
   return [];
 }
 
+const NON_HANDLER_CALLEES: ReadonlySet<string> = new Set([
+  'Response',
+  'json',
+  'text',
+  'html',
+  'redirect',
+  'jsonNoStore',
+  'unauthorized',
+  'forbidden',
+  'notFound',
+  'badRequest',
+  'methodNotAllowed',
+  'next',
+  'fetch',
+  'error',
+  'log',
+  'warn',
+]);
+
+function unwrapConsequenceCall(stmt: SyntaxNode | null): string | undefined {
+  let cur = stmt;
+  while (cur !== null) {
+    if (cur.type === 'statement_block') {
+      const children = cur.namedChildren.filter((c) => c.type !== 'comment');
+      if (children.length !== 1) return undefined;
+      cur = children[0];
+      continue;
+    }
+    if (cur.type === 'return_statement' || cur.type === 'expression_statement') {
+      cur = cur.namedChildren[0] ?? null;
+      continue;
+    }
+    if (cur.type === 'await_expression' || cur.type === 'parenthesized_expression') {
+      cur = unparenthesize(cur);
+      if (cur?.type === 'await_expression') cur = cur.namedChildren[0] ?? null;
+      continue;
+    }
+    if (cur.type === 'call_expression') {
+      const fn = cur.childForFieldName('function');
+      if (fn?.type === 'identifier' && !NON_HANDLER_CALLEES.has(fn.text)) {
+        return fn.text;
+      }
+    }
+    return undefined;
+  }
+  return undefined;
+}
+
+function collectDeclaredHandlerNames(root: SyntaxNode): ReadonlySet<string> {
+  const names = new Set<string>();
+  const scan = (node: SyntaxNode): void => {
+    if (node.type === 'function_declaration' || node.type === 'generator_function_declaration') {
+      const name = node.childForFieldName('name')?.text;
+      if (name && !NON_HANDLER_CALLEES.has(name)) names.add(name);
+      return;
+    }
+    if (node.type === 'variable_declarator') {
+      const nameNode = node.childForFieldName('name');
+      const valueNode = node.childForFieldName('value');
+      if (nameNode?.type === 'identifier' && valueNode && FUNCTION_NODE_TYPES.has(valueNode.type)) {
+        if (!NON_HANDLER_CALLEES.has(nameNode.text)) names.add(nameNode.text);
+        return;
+      }
+    }
+    if (FUNCTION_NODE_TYPES.has(node.type)) return;
+    for (const child of node.namedChildren) scan(child);
+  };
+  scan(root);
+  return names;
+}
+
 /**
- * The name of the function containing this comparison — the route's handler.
+ * When a dispatcher (like a Worker `fetch` router) checks `pathname === '/x'`
+ * and immediately delegates via `return handleX(...)`, attribute the route to
+ * `handleX` rather than the outer dispatcher — provided `handleX` is a declared
+ * handler function in the same file (never overriding `sendJson` / helpers or
+ * inventing handlers outside a function).
+ */
+function consequenceHandlerName(
+  node: SyntaxNode,
+  declaredHandlers: ReadonlySet<string>,
+): string | undefined {
+  if (enclosingFunction(node) === null) return undefined;
+  let cur: SyntaxNode | null = node;
+  while (cur.parent !== null) {
+    const parent = cur.parent;
+    if (FUNCTION_NODE_TYPES.has(parent.type)) break;
+    if (parent.type === 'if_statement' && parent.childForFieldName('condition')?.id === cur.id) {
+      const name = unwrapConsequenceCall(parent.childForFieldName('consequence'));
+      return name && declaredHandlers.has(name) ? name : undefined;
+    }
+    cur = parent;
+  }
+  return undefined;
+}
+
+function switchArmHandlerName(
+  arm: SyntaxNode,
+  declaredHandlers: ReadonlySet<string>,
+): string | undefined {
+  if (enclosingFunction(arm) === null) return undefined;
+  const value = arm.childForFieldName('value');
+  const body = arm.namedChildren.filter((c) => c.id !== value?.id && c.type !== 'comment');
+  if (body.length !== 1) return undefined;
+  const name = unwrapConsequenceCall(body[0]);
+  return name && declaredHandlers.has(name) ? name : undefined;
+}
+
+/**
+ * The function containing this comparison — the route's handler.
  *
  * Covers the declared forms and the two anonymous ones that carry a name from
  * their binding site: `const handle = (req) => …` and the object-literal method
@@ -745,16 +853,19 @@ export function extractDispatchGuardRoutes(
 
   const constants = buildConstantMap(tree.rootNode);
   const regexes = buildRegexConstantMap(tree.rootNode);
+  const declaredHandlers = collectDeclaredHandlerNames(tree.rootNode);
   const matches: MatchBindingState = { bindings: new Map(), declarations: new Map() };
 
   // Declarations and assignments are noted on the SAME walk that records the
   // bindings, and every emission happens after it, so a shadow or a rebinding
   // written below the match still refuses the name it would have poisoned.
   const visit = (node: SyntaxNode): void => {
-    if (node.type === 'binary_expression') collectFromComparison(node, found, constants);
+    if (node.type === 'binary_expression')
+      collectFromComparison(node, found, constants, declaredHandlers);
     else if (node.type === 'call_expression')
       collectFromRegexDispatch(node, found, regexes, matches);
-    else if (node.type === 'switch_statement') collectFromSwitch(node, found, constants);
+    else if (node.type === 'switch_statement')
+      collectFromSwitch(node, found, constants, declaredHandlers);
     else if (node.type === 'variable_declarator') noteDeclaration(node, matches);
     else if (
       node.type === 'assignment_expression' ||
@@ -778,7 +889,12 @@ export function extractDispatchGuardRoutes(
   }));
 }
 
-function collectFromComparison(node: SyntaxNode, out: GuardRoute[], constants: ConstantMap): void {
+function collectFromComparison(
+  node: SyntaxNode,
+  out: GuardRoute[],
+  constants: ConstantMap,
+  declaredHandlers: ReadonlySet<string>,
+): void {
   // Reached only when the comparison is FALSE — claiming the path would be
   // exactly backwards. See `isNegatedContext`.
   if (isNegatedContext(node)) return;
@@ -800,7 +916,7 @@ function collectFromComparison(node: SyntaxNode, out: GuardRoute[], constants: C
     if (value === '/' && verbs.length === 0) continue;
     pushPerVerb(out, verbs, {
       url: value,
-      handlerName: enclosingHandlerName(node),
+      handlerName: consequenceHandlerName(node, declaredHandlers) ?? enclosingHandlerName(node),
       line: node.startPosition.row + 1,
     });
     return;
@@ -835,7 +951,12 @@ function pushPerVerb(
  * different syntax, and waiting for a bug report per shape is how a graph stays
  * permanently one idiom behind the code it indexes.
  */
-function collectFromSwitch(node: SyntaxNode, out: GuardRoute[], constants: ConstantMap): void {
+function collectFromSwitch(
+  node: SyntaxNode,
+  out: GuardRoute[],
+  constants: ConstantMap,
+  declaredHandlers: ReadonlySet<string>,
+): void {
   // The grammar wraps a switch discriminant in `parenthesized_expression`,
   // unlike a comparison operand.
   const discriminant = unparenthesize(node.childForFieldName('value'));
@@ -857,7 +978,7 @@ function collectFromSwitch(node: SyntaxNode, out: GuardRoute[], constants: Const
     if (value === '/' && verbs.length === 0) continue;
     pushPerVerb(out, verbs, {
       url: value,
-      handlerName: enclosingHandlerName(arm),
+      handlerName: switchArmHandlerName(arm, declaredHandlers) ?? enclosingHandlerName(arm),
       line: arm.startPosition.row + 1,
     });
   }
