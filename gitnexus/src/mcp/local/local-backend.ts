@@ -3850,7 +3850,7 @@ export class LocalBackend {
     const [bm25Outcome, semanticOutcome, nameProbeOutcome] = await Promise.allSettled([
       timer.time('bm25', this.bm25Search(repo, ftsInput, searchLimit, ftsDisabledReason)),
       timer.time('vector', this.semanticSearch(repo, searchQuery, searchLimit, vectorDegraded)),
-      this.symbolNameProbe(repo, queryTokens.conceptTokens),
+      this.symbolNameProbe(repo, queryTokens.conceptTokens, queryTokens.mentionsTest),
     ]);
     // A rejected lane must not let the other lane outlive query(). In particular,
     // semantic search may still be importing the embedder and can start its
@@ -4588,20 +4588,27 @@ export class LocalBackend {
   /**
    * Lexical symbol-name probe across Function/Method/Class so natural-language
    * queries find camelCase/snake_case symbols even when FTS fills with Const/File hits.
-   * Best-effort: returns [] on error or unexpected row shapes.
+   * Ranks multi-token name/path hits highest so high-signal targets are not starved by `LIMIT`.
    */
-  private async symbolNameProbe(repo: RepoHandle, conceptTokens: string[]): Promise<any[]> {
+  private async symbolNameProbe(
+    repo: RepoHandle,
+    conceptTokens: string[],
+    mentionsTest = false,
+  ): Promise<any[]> {
     const tokens = [...new Set(conceptTokens.filter((t) => t.length >= 3))]
       .sort((a, b) => b.length - a.length || a.localeCompare(b))
-      .slice(0, 4);
+      .slice(0, 5);
     if (tokens.length === 0) return [];
     const params: Record<string, string> = {};
-    const predicates = tokens.map((token, idx) => {
+    const scoreTerms = tokens.map((token, idx) => {
       const key = `t${idx}`;
       params[key] = token;
-      return `lower(n.name) CONTAINS $${key}`;
+      return `(CASE WHEN lower(n.name) CONTAINS $${key} THEN 6 WHEN lower(n.filePath) CONTAINS $${key} THEN 3 ELSE 0 END)`;
     });
-    const whereClause = predicates.join(' OR ');
+    const rawScore = scoreTerms.join(' + ');
+    const rankExpr = mentionsTest
+      ? rawScore
+      : `(${rawScore} - (CASE WHEN lower(n.filePath) CONTAINS 'test' OR lower(n.filePath) CONTAINS 'spec' OR lower(n.filePath) CONTAINS 'fixture' THEN 5 ELSE 0 END))`;
     const seen = new Set<string>();
     const results: any[] = [];
     for (const label of ['Function', 'Method', 'Class']) {
@@ -4610,10 +4617,11 @@ export class LocalBackend {
           repo.lbugPath,
           `
           MATCH (n:${label})
-          WHERE ${whereClause}
-          RETURN n.id AS id, n.name AS name, labels(n)[0] AS type,
+          WITH n, (${rawScore}) AS hitScore, (${rankExpr}) AS rankScore
+          WHERE hitScore > 0
+          RETURN n.id AS id, n.name AS name, label(n) AS type,
                  n.filePath AS filePath, n.startLine AS startLine, n.endLine AS endLine
-          ORDER BY n.startLine, n.id
+          ORDER BY rankScore DESC, n.startLine, n.id
           LIMIT 40
         `,
           params,
