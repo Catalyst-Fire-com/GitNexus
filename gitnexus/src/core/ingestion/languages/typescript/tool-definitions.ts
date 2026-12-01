@@ -291,6 +291,9 @@ function handlerNodeId(
   scope: Scope,
   callableBindings: ReadonlyMap<number, string> | undefined,
 ): string | undefined {
+  if (node.type === 'arrow_function' || node.type === 'function_expression') {
+    return callableBindings?.get(node.id);
+  }
   if (node.type !== 'identifier') return undefined;
   const binding = lookup(scope, node.text);
   if (!binding || binding.invalid) return undefined;
@@ -306,6 +309,22 @@ function handlerNodeId(
       return undefined;
   } else if (binding.kind !== 'function') return undefined;
   return callableBindings?.get(binding.name.id);
+}
+
+function toolNameFromArg(node: SyntaxNode, scope: Scope): string | null {
+  const direct = plainString(node);
+  if (direct !== null) return direct;
+  if (node.type !== 'identifier') return null;
+  const binding = lookup(scope, node.text);
+  if (!binding || binding.invalid || binding.kind !== 'variable' || !binding.immutable) {
+    return null;
+  }
+  const value = binding.value;
+  if (!value) return null;
+  if (value.endIndex > node.startIndex && variableScope(binding.scope) === variableScope(scope)) {
+    return null;
+  }
+  return plainString(value);
 }
 
 /** Direct SDK registrations only; no wrapper, alias-chain or runtime-value inference. */
@@ -344,7 +363,7 @@ export function extractToolDefinitions(
     if (args.some((arg) => arg.type === 'spread_element')) continue;
     if (method.text === 'registerTool' ? args.length !== 3 : args.length < 2 || args.length > 5)
       continue;
-    const toolName = plainString(args[0]);
+    const toolName = toolNameFromArg(args[0], scopes.get(call.id)!);
     if (toolName === null) continue;
     const description =
       method.text === 'registerTool'

@@ -3040,8 +3040,16 @@ const processFileGroupFiles = (
       });
 
       // Keep actual emitted identities; providers must not reconstruct graph IDs.
-      if (nameNode && (nodeLabel === 'Function' || nodeLabel === 'Method')) {
-        callableBindings.set(nameNode.id, nodeId);
+      if (nodeLabel === 'Function' || nodeLabel === 'Method') {
+        if (nameNode) {
+          callableBindings.set(nameNode.id, nodeId);
+        } else if (
+          definitionNode &&
+          (definitionNode.type === 'arrow_function' ||
+            definitionNode.type === 'function_expression')
+        ) {
+          callableBindings.set(definitionNode.id, nodeId);
+        }
       }
 
       // enclosingClassId already computed above (before nodeId generation)

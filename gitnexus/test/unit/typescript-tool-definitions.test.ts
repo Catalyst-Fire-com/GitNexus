@@ -475,4 +475,45 @@ describe('SDK tool registration extraction', () => {
       },
     ]);
   });
+
+  it('resolves immutable const tool names while rejecting mutable, reassigned, and TDZ names', () => {
+    const source = `
+      import { McpServer } from '@modelcontextprotocol/server';
+      const server = new McpServer({ name: 'example', version: '2' });
+      const UNDO_TOOL = 'undo_change';
+      let mutable = 'mutable_tool';
+      const laterReassigned = 'first';
+      laterReassigned = 'second';
+      server.registerTool(UNDO_TOOL, { description: 'Undo' }, async () => ({}));
+      server.registerTool(mutable, {}, async () => ({}));
+      server.registerTool(laterReassigned, {}, async () => ({}));
+      server.registerTool(BEFORE_INIT, {}, async () => ({}));
+      const BEFORE_INIT = 'before_init';
+    `;
+    expect(metadata(source)).toEqual([{ toolName: 'undo_change', description: 'Undo' }]);
+  });
+
+  it('links inline arrow_function and function_expression handlers via callableBindings', () => {
+    const tree = tsParser.parse(`
+      import { McpServer } from '@modelcontextprotocol/server';
+      const server = new McpServer({ name: 'example', version: '2' });
+      server.registerTool('inline_arrow', { description: 'Arrow' }, async (args) => ({ args }));
+      server.registerTool('inline_fn', { description: 'Fn' }, function () { return {}; });
+    `);
+    const arrowNode = tree.rootNode.descendantsOfType('arrow_function')[0];
+    const fnExprNode = tree.rootNode.descendantsOfType('function_expression')[0];
+    const bindings = new Map([
+      [arrowNode.id, 'Function:src/server.ts:fn_4_0#0'],
+      [fnExprNode.id, 'Function:src/server.ts:fn_5_0#0'],
+    ]);
+    expect(
+      extractToolDefinitions(tree, 'src/server.ts', 0, bindings).map((tool) => [
+        tool.toolName,
+        tool.handlerNodeId,
+      ]),
+    ).toEqual([
+      ['inline_arrow', 'Function:src/server.ts:fn_4_0#0'],
+      ['inline_fn', 'Function:src/server.ts:fn_5_0#0'],
+    ]);
+  });
 });
