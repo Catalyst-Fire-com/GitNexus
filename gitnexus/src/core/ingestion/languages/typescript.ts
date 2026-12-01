@@ -398,6 +398,7 @@ export const BUILT_INS: ReadonlySet<string> = new Set([
   'WeakMap',
   'WeakSet',
   'Promise',
+  'Reflect',
   'resolve',
   'reject',
   'then',
