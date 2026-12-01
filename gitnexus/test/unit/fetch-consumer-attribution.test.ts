@@ -40,7 +40,12 @@ const site = (
 });
 
 const reasons = (graph: KnowledgeGraph): string[] =>
-  [...graph.iterRelationshipsByType('FETCHES')].map((r) => r.reason);
+  [...graph.iterRelationshipsByType('FETCHES')]
+    .filter((r) => r.sourceId.startsWith('File:'))
+    .map((r) => r.reason);
+
+const callableEdges = (graph: KnowledgeGraph) =>
+  [...graph.iterRelationshipsByType('FETCHES')].filter((r) => !r.sourceId.startsWith('File:'));
 
 describe('FETCHES consumer attribution (#3644)', () => {
   it('names the callable whose span contains the request site', () => {
@@ -61,7 +66,9 @@ describe('FETCHES consumer attribution (#3644)', () => {
     // the first one winning; now they share the edge.
     processNextjsFetchRoutes(graph, [site(12), site(3)], REPOS);
 
-    const edges = [...graph.iterRelationshipsByType('FETCHES')];
+    const edges = [...graph.iterRelationshipsByType('FETCHES')].filter((r) =>
+      r.sourceId.startsWith('File:'),
+    );
     expect(edges).toHaveLength(1);
     expect(edges[0].sourceId).toBe('File:src/client.ts');
     expect(edges[0].targetId).toBe('Route:GET /api/repos');
@@ -69,6 +76,14 @@ describe('FETCHES consumer attribution (#3644)', () => {
     expect(edges[0].reason).toBe(
       'fetch-url-match|fetches:2|via:Function:src/client.ts:fetchRepos|via:Function:src/client.ts:refresh',
     );
+    expect(
+      callableEdges(graph)
+        .map((e) => `${e.sourceId}->${e.targetId}`)
+        .sort(),
+    ).toEqual([
+      'Function:src/client.ts:fetchRepos->Route:GET /api/repos',
+      'Function:src/client.ts:refresh->Route:GET /api/repos',
+    ]);
   });
 
   it('picks the innermost callable, a method or constructor as well as a function', () => {

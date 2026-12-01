@@ -10647,7 +10647,7 @@ export class LocalBackend {
       MATCH (n:Route)
       WHERE n.id STARTS WITH 'Route:' ${routeFilter}
       OPTIONAL MATCH (consumer)-[r:CodeRelation]->(n)
-      WHERE r.type = 'FETCHES'
+      WHERE r.type = 'FETCHES' AND consumer.id STARTS WITH 'File:'
       RETURN n.id AS routeId, n.name AS routeName, n.filePath AS handlerFile,
              n.responseKeys AS responseKeys, n.errorKeys AS errorKeys, n.middleware AS middleware,
              consumer.name AS consumerName, consumer.filePath AS consumerFile,

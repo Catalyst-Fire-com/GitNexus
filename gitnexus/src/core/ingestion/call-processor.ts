@@ -974,5 +974,19 @@ export const processNextjsFetchRoutes = (
       confidence: 0.9,
       reason,
     });
+
+    // Emit callable -> FETCHES -> Route alongside the File edge so symbol-level
+    // context, impact, and traces connect directly from component/helper to route.
+    for (const via of edge.via) {
+      if (via.startsWith('File:') || !graph.getNode(via)) continue;
+      graph.addRelationship({
+        id: generateId('FETCHES', `${via}->${edge.targetId}`),
+        sourceId: via,
+        targetId: edge.targetId,
+        type: 'FETCHES',
+        confidence: 0.9,
+        reason: 'fetch-url-match',
+      });
+    }
   }
 };

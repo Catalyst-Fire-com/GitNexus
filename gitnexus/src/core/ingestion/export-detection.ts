@@ -17,11 +17,26 @@ export type ExportChecker = (node: SyntaxNode, name: string) => boolean;
 // Per-language export checkers
 // ============================================================================
 
-/** JS/TS: walk ancestors looking for export_statement or export_specifier. */
+/** Boundaries inside a JS/TS module export that enclose non-exported locals, callbacks, or object members. */
+const TS_EXPORT_BOUNDARY_TYPES: ReadonlySet<string> = new Set([
+  'statement_block',
+  'object',
+  'array',
+  'arguments',
+  'call_expression',
+  'pair',
+  'formal_parameters',
+  'return_statement',
+]);
+
+/** JS/TS: walk ancestors looking for export_statement or export_specifier without crossing inner scope/value boundaries. */
 export const tsExportChecker: ExportChecker = (node, _name) => {
   let current: SyntaxNode | null = node;
   while (current) {
     const type = current.type;
+    if (current !== node && TS_EXPORT_BOUNDARY_TYPES.has(type)) {
+      return false;
+    }
     if (
       type === 'export_statement' ||
       type === 'export_specifier' ||
