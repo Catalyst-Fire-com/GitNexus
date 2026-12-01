@@ -63,6 +63,11 @@ import { queryConvexDispatchMetadata } from './convex-metadata.js';
 import { isValidQueryParams } from '../../core/lbug/query-params.js';
 import { toDisplayLine } from './line-display.js';
 import { shapeQueryProcessAttaches } from './query-process-attaches.js';
+import {
+  extractQueryTokens,
+  scoreSymbolCandidate,
+  type RankableSymbolCandidate,
+} from '../../core/search/symbol-query-ranker.js';
 import { LBUG_ID_PROBE_BATCH_SIZE, LBUG_QUERY_BATCH_SIZE } from '../../core/lbug/query-batch.js';
 import type { BM25SearchResult } from '../../core/search/bm25-index.js';
 import { chunk, mapConcurrent } from '../../lib/utils.js';
@@ -3835,26 +3840,28 @@ export class LocalBackend {
     const timer = new PhaseTimer();
     const wallStart = performance.now();
 
-    // Step 1: Run hybrid search to get matching symbols. BM25 and vector
-    // search run concurrently via Promise.all — use `timer.time()` for
-    // each so both get independent wall-time records without fighting
-    // over a single `current` phase slot.
+    // Step 1: Run hybrid search + direct symbol name probe concurrently via
+    // Promise.allSettled — use `timer.time()` for each independent lane.
+    const queryTokens = extractQueryTokens(searchQuery);
+    const ftsInput = queryTokens.ftsQuery || searchQuery;
     const searchLimit = processLimit * maxSymbolsPerProcess; // fetch enough raw results
     const ftsDisabledReason = getFtsDisabledReason(meta?.capabilities?.fts);
     const vectorDegraded: { reason?: string; embeddingDims?: number } = {};
-    const [bm25Outcome, semanticOutcome] = await Promise.allSettled([
-      timer.time('bm25', this.bm25Search(repo, searchQuery, searchLimit, ftsDisabledReason)),
+    const [bm25Outcome, semanticOutcome, nameProbeOutcome] = await Promise.allSettled([
+      timer.time('bm25', this.bm25Search(repo, ftsInput, searchLimit, ftsDisabledReason)),
       timer.time('vector', this.semanticSearch(repo, searchQuery, searchLimit, vectorDegraded)),
+      this.symbolNameProbe(repo, queryTokens.conceptTokens),
     ]);
     // A rejected lane must not let the other lane outlive query(). In particular,
     // semantic search may still be importing the embedder and can start its
     // sidecar after a one-shot CLI has already run disconnect() in `finally`.
-    // Settle both lanes first, then preserve Promise.all's left-to-right error
+    // Settle all lanes first, then preserve Promise.all's left-to-right error
     // precedence for callers.
     if (bm25Outcome.status === 'rejected') throw bm25Outcome.reason;
     if (semanticOutcome.status === 'rejected') throw semanticOutcome.reason;
     const bm25SearchResult = bm25Outcome.value;
     const semanticResults = semanticOutcome.value;
+    const nameProbeResults = nameProbeOutcome.status === 'fulfilled' ? nameProbeOutcome.value : [];
 
     // Guard against undefined results (#1489) — when FTS is entirely
     // unavailable the search helper may return an unexpected shape.
@@ -3910,6 +3917,24 @@ export class LocalBackend {
       } else {
         scoreMap.set(key, { score: rrfScore, data: result });
       }
+    }
+
+    for (const result of nameProbeResults) {
+      if (!result?.nodeId) continue;
+      const existing = scoreMap.get(result.nodeId);
+      if (existing) {
+        existing.score += 0.005;
+      } else {
+        scoreMap.set(result.nodeId, { score: 0.005, data: result });
+      }
+    }
+
+    for (const entry of scoreMap.values()) {
+      entry.score = scoreSymbolCandidate(
+        entry.data as RankableSymbolCandidate,
+        queryTokens,
+        entry.score,
+      );
     }
 
     // Tiebreak on the key (#2787). `rrfScore` is `1 / (60 + i)` off the ARRAY
@@ -4558,6 +4583,72 @@ export class LocalBackend {
       ...(warnings.length > 0 && { warning: warnings.join(' ') }),
       ...((enrichmentDegraded || ftsPartial) && { partial: true }),
     };
+  }
+
+  /**
+   * Lexical symbol-name probe across Function/Method/Class so natural-language
+   * queries find camelCase/snake_case symbols even when FTS fills with Const/File hits.
+   * Best-effort: returns [] on error or unexpected row shapes.
+   */
+  private async symbolNameProbe(repo: RepoHandle, conceptTokens: string[]): Promise<any[]> {
+    const tokens = [...new Set(conceptTokens.filter((t) => t.length >= 3))]
+      .sort((a, b) => b.length - a.length || a.localeCompare(b))
+      .slice(0, 4);
+    if (tokens.length === 0) return [];
+    const params: Record<string, string> = {};
+    const predicates = tokens.map((token, idx) => {
+      const key = `t${idx}`;
+      params[key] = token;
+      return `lower(n.name) CONTAINS $${key}`;
+    });
+    const whereClause = predicates.join(' OR ');
+    const seen = new Set<string>();
+    const results: any[] = [];
+    for (const label of ['Function', 'Method', 'Class']) {
+      try {
+        const rows = await executeParameterized(
+          repo.lbugPath,
+          `
+          MATCH (n:${label})
+          WHERE ${whereClause}
+          RETURN n.id AS id, n.name AS name, labels(n)[0] AS type,
+                 n.filePath AS filePath, n.startLine AS startLine, n.endLine AS endLine
+          ORDER BY n.startLine, n.id
+          LIMIT 40
+        `,
+          params,
+        );
+        for (const row of rows) {
+          const id = row?.id ?? row?.[0];
+          const name = row?.name ?? row?.[1];
+          const type = row?.type ?? row?.[2] ?? label;
+          const filePath = row?.filePath ?? row?.[3];
+          if (
+            typeof id !== 'string' ||
+            typeof name !== 'string' ||
+            typeof filePath !== 'string' ||
+            !id ||
+            !name ||
+            !filePath ||
+            seen.has(id)
+          ) {
+            continue;
+          }
+          seen.add(id);
+          results.push({
+            nodeId: id,
+            name,
+            type: typeof type === 'string' && type ? type : label,
+            filePath,
+            startLine: row?.startLine ?? row?.[4],
+            endLine: row?.endLine ?? row?.[5],
+          });
+        }
+      } catch {
+        /* best-effort per-label probe */
+      }
+    }
+    return results;
   }
 
   /**
