@@ -1159,5 +1159,31 @@ describe('dispatch-guard route extraction', () => {
       expect(byUrl.get('/api/inline')).toBe('fetch');
       expect(byUrl.get('/api/health')).toBe('handleHealth');
     });
+
+    it('attributes imported delegate handlers and prefers delegate branches over earlier guards', () => {
+      const tsParser = new Parser();
+      tsParser.setLanguage(TypeScript.typescript);
+      const workerCode = `
+        import { cardDrawn, type SomeType } from './card-drawn';
+        import { handleAppFeedback } from './tools/feedback';
+        async function handleMe(request: Request) { return Response.json({ ok: true }); }
+        export async function routeRequest(request: Request, url: URL) {
+          const pathname = url.pathname;
+          if (pathname === '/api/version' || pathname === '/api/me') {
+            if (request.method !== 'GET') return new Response(null, { status: 405 });
+          }
+          if (pathname === '/api/card-drawn') return cardDrawn(request);
+          if (pathname === '/api/feedback') return handleAppFeedback(request);
+          if (pathname === '/api/me') return handleMe(request);
+          return new Response(null, { status: 404 });
+        }
+      `;
+      const routes = extractDispatchGuardRoutes(tsParser.parse(workerCode), 'af/src/worker.ts');
+      const byUrl = new Map(routes.map((r) => [r.routePath, r.handlerName]));
+      expect(byUrl.get('/api/card-drawn')).toBe('cardDrawn');
+      expect(byUrl.get('/api/feedback')).toBe('handleAppFeedback');
+      expect(byUrl.get('/api/me')).toBe('handleMe');
+      expect(byUrl.get('/api/version')).toBe('routeRequest');
+    });
   });
 });

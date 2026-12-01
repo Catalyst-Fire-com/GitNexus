@@ -601,6 +601,21 @@ function collectDeclaredHandlerNames(root: SyntaxNode): ReadonlySet<string> {
       if (name && !NON_HANDLER_CALLEES.has(name)) names.add(name);
       return;
     }
+    if (node.type === 'import_statement') {
+      if (!/^import\s+type\b/.test(node.text)) {
+        const clause = node.namedChildren.find((c) => c.type === 'import_clause');
+        const namedImports = clause?.namedChildren.find((c) => c.type === 'named_imports');
+        if (namedImports) {
+          for (const spec of namedImports.namedChildren) {
+            if (spec.type !== 'import_specifier' || /^type\s/.test(spec.text)) continue;
+            const localName =
+              spec.childForFieldName('alias')?.text ?? spec.childForFieldName('name')?.text;
+            if (localName && !NON_HANDLER_CALLEES.has(localName)) names.add(localName);
+          }
+        }
+      }
+      return;
+    }
     if (node.type === 'variable_declarator') {
       const nameNode = node.childForFieldName('name');
       const valueNode = node.childForFieldName('value');
@@ -825,6 +840,7 @@ interface GuardRoute {
   readonly url: string;
   readonly verb: string | null;
   readonly handlerName: string | undefined;
+  readonly isDelegate?: boolean;
   readonly line: number;
 }
 
@@ -914,9 +930,11 @@ function collectFromComparison(
     const verbs = governingVerbs(node);
     // A bare `/` is only a route when a verb says so — see the module header.
     if (value === '/' && verbs.length === 0) continue;
+    const delegate = consequenceHandlerName(node, declaredHandlers);
     pushPerVerb(out, verbs, {
       url: value,
-      handlerName: consequenceHandlerName(node, declaredHandlers) ?? enclosingHandlerName(node),
+      handlerName: delegate ?? enclosingHandlerName(node),
+      ...(delegate ? { isDelegate: true } : {}),
       line: node.startPosition.row + 1,
     });
     return;
@@ -976,9 +994,11 @@ function collectFromSwitch(
     const value = literalValue(caseValue, constants);
     if (value === null || !isPathLiteral(value)) continue;
     if (value === '/' && verbs.length === 0) continue;
+    const delegate = switchArmHandlerName(arm, declaredHandlers);
     pushPerVerb(out, verbs, {
       url: value,
-      handlerName: switchArmHandlerName(arm, declaredHandlers) ?? enclosingHandlerName(arm),
+      handlerName: delegate ?? enclosingHandlerName(arm),
+      ...(delegate ? { isDelegate: true } : {}),
       line: arm.startPosition.row + 1,
     });
   }
@@ -1349,12 +1369,18 @@ function isTruthinessPosition(node: SyntaxNode): boolean {
  * {@link reconcileDispatchGuardRoutes}, which needs the whole repo to do it.
  */
 function dedupeWithinFile(routes: readonly GuardRoute[]): GuardRoute[] {
-  const seen = new Set<string>();
+  const seen = new Map<string, number>();
   const out: GuardRoute[] = [];
   for (const route of routes) {
     const key = `${route.verb ?? ''} ${route.url}`;
-    if (seen.has(key)) continue;
-    seen.add(key);
+    const existingIdx = seen.get(key);
+    if (existingIdx !== undefined) {
+      if (!out[existingIdx].isDelegate && route.isDelegate) {
+        out[existingIdx] = route;
+      }
+      continue;
+    }
+    seen.set(key, out.length);
     out.push(route);
   }
   return out;

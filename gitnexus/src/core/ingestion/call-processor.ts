@@ -32,7 +32,10 @@ import {
 } from './route-extractors/route-path.js';
 import { extractReturnTypeName } from './type-extractors/shared.js';
 import { DATA_ROUTE_TABLE_SOURCE } from './route-extractors/data-route-table.js';
-import { reconcileDispatchGuardRoutes } from './route-extractors/dispatch-guard.js';
+import {
+  DISPATCH_GUARD_SOURCE,
+  reconcileDispatchGuardRoutes,
+} from './route-extractors/dispatch-guard.js';
 import { toZeroBasedLine } from './utils/line-base.js';
 import { EnclosingCallableIndex } from './enclosing-callable.js';
 
@@ -657,7 +660,15 @@ export function resolveRouteHandlerSymbols(
     // An inherited handler is declared in another file than the route's own,
     // where another class may declare a method of the same name.
     const defs = model.symbols.lookupExactAll(dr.handlerFilePath ?? dr.filePath, dr.handlerName);
-    if (defs.length <= 1) return defs[0]?.nodeId;
+    if (defs.length === 1) return defs[0]?.nodeId;
+    if (
+      defs.length === 0 &&
+      dr.source === DISPATCH_GUARD_SOURCE &&
+      dr.handlerFilePath === undefined
+    ) {
+      return resolveDataRouteHandler(dr.filePath, dr.handlerName);
+    }
+    if (defs.length === 0) return undefined;
     return dr.handlerRange === undefined ? undefined : declaredAt(defs, dr.handlerRange);
   };
 
