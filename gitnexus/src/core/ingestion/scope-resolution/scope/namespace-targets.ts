@@ -87,11 +87,30 @@ export function collectNamespaceTargets(
 
   const moduleFileExists = options?.moduleFileExists ?? ((): boolean => false);
 
+  // Only names that appear on at least one live namespace edge in `scopeIds` can
+  // enter `out` or collide with a namespace edge; skip pure named-import spellings
+  // before running per-name lexical claim lookups.
+  const namespaceCandidateNames = new Set<string>();
+  for (const id of scopeIds) {
+    for (const edge of scopes.imports.edgesAt(id) ?? []) {
+      if (
+        edge.typeOnly !== true &&
+        edge.kind === 'namespace' &&
+        edge.targetFile !== null &&
+        edge.linkStatus !== 'unresolved'
+      ) {
+        namespaceCandidateNames.add(edge.localName);
+      }
+    }
+  }
+  if (namespaceCandidateNames.size === 0) return out;
+
   const selectionCache = new Map<string, ReturnType<typeof lookupNameClaim>>();
   const initialScope = options?.inScope ?? parsed.moduleScope;
   const useClaims = scopes.scopeTree?.getScope(initialScope)?.bindings !== undefined;
   const edgeVisible = (edge: ImportEdge): boolean => {
     if (edge.typeOnly === true) return false;
+    if (!namespaceCandidateNames.has(edge.localName)) return false;
     if (!useClaims) return true; // compatibility with legacy import-only index views
     let claim = selectionCache.get(edge.localName);
     if (claim === undefined) {

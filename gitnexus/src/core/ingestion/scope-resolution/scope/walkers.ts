@@ -50,9 +50,17 @@ import {
   stripTemplateArguments,
 } from '../../utils/template-arguments.js';
 import { definitionIdPosition } from '../utils/definition-id.js';
-import { cachedNameLookupStart } from './name-lookup-cache.js';
+import { cachedNameLookupStart, isCachedAbsentRoot } from './name-lookup-cache.js';
 
 const EMPTY_BINDINGS: readonly BindingRef[] = Object.freeze([]);
+const EMPTY_IMPORTS: readonly NameClaimResult['imports'][number][] = Object.freeze([]);
+const EMPTY_CLAIMS: readonly NameClaimResult['claims'][number][] = Object.freeze([]);
+const ABSENT_CLAIM_RESULT: NameClaimResult = Object.freeze({
+  status: 'absent',
+  bindings: EMPTY_BINDINGS,
+  imports: EMPTY_IMPORTS,
+  claims: EMPTY_CLAIMS,
+});
 
 interface IndexedNameLookupOptions extends NameLookupOptions {
   readonly classCandidateFilter?: (def: SymbolDefinition) => boolean;
@@ -81,21 +89,30 @@ export function lookupNameClaim(
   scopes: ScopeResolutionIndexes,
   options: IndexedNameLookupOptions = {},
 ): NameClaimResult {
+  const start = cachedNameLookupStart(startScope, name, scopes, options.skipEnclosingClasses);
+  if (isCachedAbsentRoot(start, name, scopes, options.skipEnclosingClasses)) {
+    return ABSENT_CLAIM_RESULT;
+  }
+  const filter = options.classCandidateFilter;
+  const hasAugmentations =
+    scopes.bindingAugmentations !== undefined && scopes.bindingAugmentations.size !== 0;
+  const hasIndexed = scopes.bindings !== undefined && scopes.bindings.size !== 0;
+  const hasNamespaceChannels = (scopes.accessibleNamespacesByScope?.size ?? 0) > 0;
+  const hasWorkspaceFqn = (scopes.workspaceFqnBindings?.size ?? 0) > 0;
   return lookupLexicalName(
-    cachedNameLookupStart(startScope, name, scopes, options.skipEnclosingClasses),
+    start,
     name,
     {
       scopes: scopes.scopeTree,
       importsAt: (scope) => scopes.imports?.edgesAt(scope.id) ?? scope.imports,
       bindingsAt: (scope, spelling) => {
-        const local = compatibleClassBindings(
-          scope.bindings.get(spelling) ?? EMPTY_BINDINGS,
-          options.classCandidateFilter,
-        );
-        const augmented = compatibleClassBindings(
-          scopes.bindingAugmentations.get(scope.id)?.get(spelling) ?? EMPTY_BINDINGS,
-          options.classCandidateFilter,
-        );
+        const rawLocal = scope.bindings.get(spelling) ?? EMPTY_BINDINGS;
+        const local = filter === undefined ? rawLocal : compatibleClassBindings(rawLocal, filter);
+        const rawAugmented = hasAugmentations
+          ? (scopes.bindingAugmentations.get(scope.id)?.get(spelling) ?? EMPTY_BINDINGS)
+          : EMPTY_BINDINGS;
+        const augmented =
+          filter === undefined ? rawAugmented : compatibleClassBindings(rawAugmented, filter);
         // Unrelated claims must not change the legacy local binding tier.
         // Providers may add candidates that share that selected tier.
         if (local.length > 0 && nameClaimsFor(scope, spelling).length === 0) {
@@ -103,29 +120,34 @@ export function lookupNameClaim(
             options.expandLocalBindings?.(
               scope,
               local,
-              scopes.bindings.get(scope.id)?.get(spelling) ?? EMPTY_BINDINGS,
+              (hasIndexed ? scopes.bindings.get(scope.id)?.get(spelling) : undefined) ??
+                EMPTY_BINDINGS,
             ) ?? EMPTY_BINDINGS;
           if (additional.length === 0 && augmented.length === 0) return local;
+          const filteredAdditional =
+            filter === undefined ? additional : compatibleClassBindings(additional, filter);
           return [
             ...local,
-            ...compatibleClassBindings(additional, options.classCandidateFilter),
+            ...filteredAdditional,
             ...augmented.filter(
               (binding) =>
                 binding.declarationRange !== undefined || binding.availableFrom !== undefined,
             ),
           ];
         }
-        const indexed = compatibleClassBindings(
-          scopes.bindings.get(scope.id)?.get(spelling) ?? EMPTY_BINDINGS,
-          options.classCandidateFilter,
-        );
-        const namespace =
-          collectNamespaceFqnBindings(scope.id, spelling, scopes, options.classCandidateFilter) ??
-          EMPTY_BINDINGS;
-        const workspace = compatibleClassBindings(
-          scopes.workspaceFqnBindings?.get(spelling) ?? EMPTY_BINDINGS,
-          options.classCandidateFilter,
-        );
+        const rawIndexed = hasIndexed
+          ? (scopes.bindings.get(scope.id)?.get(spelling) ?? EMPTY_BINDINGS)
+          : EMPTY_BINDINGS;
+        const indexed =
+          filter === undefined ? rawIndexed : compatibleClassBindings(rawIndexed, filter);
+        const namespace = hasNamespaceChannels
+          ? (collectNamespaceFqnBindings(scope.id, spelling, scopes, filter) ?? EMPTY_BINDINGS)
+          : EMPTY_BINDINGS;
+        const rawWorkspace = hasWorkspaceFqn
+          ? (scopes.workspaceFqnBindings?.get(spelling) ?? EMPTY_BINDINGS)
+          : EMPTY_BINDINGS;
+        const workspace =
+          filter === undefined ? rawWorkspace : compatibleClassBindings(rawWorkspace, filter);
         const total =
           local.length + indexed.length + augmented.length + namespace.length + workspace.length;
         if (total === 0) return EMPTY_BINDINGS;

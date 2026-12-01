@@ -299,9 +299,13 @@ export function lookupLexicalName(
   let selectionOptions = options;
   let forcedClaims: readonly NameClaim[] | undefined;
   let carriedConstructor: TypeRef | undefined;
-  const visited = new Set<ScopeId>();
-  while (id !== null && !visited.has(id)) {
-    visited.add(id);
+  let visited: Set<ScopeId> | undefined;
+  let hops = 0;
+  while (id !== null && (visited === undefined || !visited.has(id))) {
+    if (visited !== undefined) visited.add(id);
+    else if (++hops >= 16) {
+      visited = new Set<ScopeId>([startScope, id]);
+    }
     const scope = sources.scopes.getScope(id);
     if (scope === undefined) return { ...ABSENT, status: 'blocked' };
     if (
@@ -355,7 +359,8 @@ export function lookupLexicalName(
     const hasClaimsForName = nameClaims.length > 0;
     const allBindings =
       sources.bindingsAt?.(scope, name) ?? scope.bindings.get(name) ?? NO_BINDINGS;
-    const allImports = importsFor(sources.importsAt?.(scope) ?? scope.imports ?? NO_IMPORTS, name);
+    const rawImports = sources.importsAt?.(scope) ?? scope.imports ?? NO_IMPORTS;
+    const allImports = rawImports.length === 0 ? NO_IMPORTS : importsFor(rawImports, name);
     let bindings = availableBindings(allBindings, position);
     let imports = allImports;
     if (selected.status === 'selected') {

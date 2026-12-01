@@ -141,6 +141,7 @@ import { answeredSiteKey, withdrawAnsweredReceiverDrops } from '../resolution-ou
 import { isDebugHeapEnabled, logHeapProbe } from '../../utils/heap-probe.js';
 import { parseTruthyEnv } from '../../utils/env.js';
 import { callResultBindingKey, selectedCallKey } from '../passes/provider-call-outcome.js';
+import { withCachedNameLookups } from '../scope/name-lookup-cache.js';
 
 function setCallResultBinding(scope: Scope, name: string, returned: TypeRef | undefined): boolean {
   const bindings = scope.typeBindings as Map<string, TypeRef>;
@@ -1747,7 +1748,9 @@ export function runScopeResolution(
   // ── Phase 4: emit graph edges (LOAD-BEARING ORDER — see I1) ────────────
   input.onProgress?.('linking symbols', files.length, files.length);
   const handledSites = new Set<string>(preEmittedInheritanceSites);
-  const deferredIndirectCollection = collectDeferredIndirectCollection(emitParsedFiles, indexes);
+  const deferredIndirectCollection = withCachedNameLookups(indexes, () =>
+    collectDeferredIndirectCollection(emitParsedFiles, indexes),
+  );
   const deferredIndirectSites = deferredIndirectCollection.sites;
   probeEmit(
     'indirect-collection-end',
@@ -2016,143 +2019,160 @@ export function runScopeResolution(
     `handled=${handledSites.size} replayedBindings=${replayedCallResultBindings}`,
   );
   for (const key of deferredIndirectSites) referenceSkipSites.add(key);
-  const { emitted, skipped } = callableFlowOnly
-    ? { emitted: 0, skipped: 0 }
-    : emitReferencesViaLookup(
-        graph,
-        indexes,
-        referenceIndex,
-        postHeritageNodeLookup,
-        referenceSkipSites,
-        calleeIdAccumulator,
-        // A blocklist, so it needs no arming: empty means "nothing identified as
-        // function-local", which is also what an uninspected repo means, and
-        // both correctly emit. See the build site above for why the earlier
-        // allowlist could not be made safe this way.
-        functionLocalValueDefIds,
-        { markConstructionSites: provider.markConstructionSites === true },
-      );
-  // Last-resort property resolution by workspace-unique name (A1/A5). Runs
-  // after every precise pass and only sees what they left behind, so a
-  // scope-resolved target always wins. Sites the generic bridge already
-  // resolved are excluded explicitly: `graph.addRelationship` is
-  // first-write-wins per edge id, which stops a DUPLICATE but not a second
-  // edge to a DIFFERENT target, and second-guessing a resolved receiver is
-  // exactly the wrong-edge-in-the-safety-gate case this must not create.
-  const uniqueNameSkipSites = referenceSkipSites;
-  probeEmit('references-end', `emitted=${emitted} skipped=${skipped}`);
-  for (const [fromScope, refs] of referenceIndex.bySourceScope) {
-    const fromFilePath = indexes.scopeTree.getScope(fromScope)?.filePath;
-    if (fromFilePath === undefined) continue;
-    for (const ref of refs) {
-      uniqueNameSkipSites.add(callableFlowSiteKey(fromFilePath, ref.atRange));
+  const {
+    emitted,
+    skipped,
+    importedValueRefs,
+    returnShapeMembers,
+    uniqueNameProperties,
+    propertyDispatch,
+  } = withCachedNameLookups(indexes, () => {
+    const refLookup = callableFlowOnly
+      ? { emitted: 0, skipped: 0 }
+      : emitReferencesViaLookup(
+          graph,
+          indexes,
+          referenceIndex,
+          postHeritageNodeLookup,
+          referenceSkipSites,
+          calleeIdAccumulator,
+          // A blocklist, so it needs no arming: empty means "nothing identified as
+          // function-local", which is also what an uninspected repo means, and
+          // both correctly emit. See the build site above for why the earlier
+          // allowlist could not be made safe this way.
+          functionLocalValueDefIds,
+          { markConstructionSites: provider.markConstructionSites === true },
+        );
+    // Last-resort property resolution by workspace-unique name (A1/A5). Runs
+    // after every precise pass and only sees what they left behind, so a
+    // scope-resolved target always wins. Sites the generic bridge already
+    // resolved are excluded explicitly: `graph.addRelationship` is
+    // first-write-wins per edge id, which stops a DUPLICATE but not a second
+    // edge to a DIFFERENT target, and second-guessing a resolved receiver is
+    // exactly the wrong-edge-in-the-safety-gate case this must not create.
+    const uniqueNameSkipSites = referenceSkipSites;
+    probeEmit('references-end', `emitted=${refLookup.emitted} skipped=${refLookup.skipped}`);
+    for (const [fromScope, refs] of referenceIndex.bySourceScope) {
+      const fromFilePath = indexes.scopeTree.getScope(fromScope)?.filePath;
+      if (fromFilePath === undefined) continue;
+      for (const ref of refs) {
+        uniqueNameSkipSites.add(callableFlowSiteKey(fromFilePath, ref.atRange));
+      }
     }
-  }
-  // Gated on the language's own field-name-fallback policy. A statically-typed
-  // language sets `fieldFallbackOnMethodLookup: false` precisely because
-  // matching a member by name over-connects when a real type system could have
-  // answered exactly; inferring an ACCESSES edge by name is the same claim, so
-  // it must obey the same opt-out rather than route around it.
-  // Cross-file value references (A2): the read/write counterpart to
-  // `emitFreeCallFallback`. Runs BEFORE unique-name inference so a precise
-  // import-resolved target always wins over a name guess.
-  const importedValueRefs = callableFlowOnly
-    ? { emitted: 0 }
-    : emitImportedValueReferences(
-        graph,
-        indexes,
-        emitParsedFiles,
-        postHeritageNodeLookup,
-        uniqueNameSkipSites,
-        recordSourceBinding,
-      );
+    // Gated on the language's own field-name-fallback policy. A statically-typed
+    // language sets `fieldFallbackOnMethodLookup: false` precisely because
+    // matching a member by name over-connects when a real type system could have
+    // answered exactly; inferring an ACCESSES edge by name is the same claim, so
+    // it must obey the same opt-out rather than route around it.
+    // Cross-file value references (A2): the read/write counterpart to
+    // `emitFreeCallFallback`. Runs BEFORE unique-name inference so a precise
+    // import-resolved target always wins over a name guess.
+    const importedValueRefs = callableFlowOnly
+      ? { emitted: 0 }
+      : emitImportedValueReferences(
+          graph,
+          indexes,
+          emitParsedFiles,
+          postHeritageNodeLookup,
+          uniqueNameSkipSites,
+          recordSourceBinding,
+        );
 
-  // A language that opts out of name fallback still gets DETECTION. Skipping
-  // the pass outright also skipped its reporting, so a TypeScript read whose
-  // only anchor is JavaScript answered the same silent empty as the JS-read /
-  // TS-anchor case R3-1 was filed about — the identical defect, mirrored.
-  // `reportOnly` counts without emitting: no edge, no inference, no change to
-  // what the opt-out protects.
-  // PRECISE first (R3-5). A call result's return shape names WHICH producer a
-  // receiver holds, so it answers exactly the case name inference must refuse:
-  // several functions returning the same field name. Sites it resolves are
-  // added to the skip set, so the fallback below never second-guesses them.
-  const sharedPropertyIndex = input.prebuiltPropertyNameIndex ?? buildPropertyNameIndex(graph);
-  probeEmit('imported-values-end', `skipSites=${uniqueNameSkipSites.size}`);
-  const answeredAfterReceiverPass = new Set<string>();
-  const returnShapeMembers = callableFlowOnly
-    ? { emitted: 0, memberNotOnShape: 0 }
-    : emitReturnShapeMemberAccesses(
-        graph,
-        indexes,
-        emitParsedFiles,
-        postHeritageNodeLookup,
-        uniqueNameSkipSites,
-        sharedPropertyIndex,
-        uniqueNameSkipSites,
-        answeredAfterReceiverPass,
-      );
+    // A language that opts out of name fallback still gets DETECTION. Skipping
+    // the pass outright also skipped its reporting, so a TypeScript read whose
+    // only anchor is JavaScript answered the same silent empty as the JS-read /
+    // TS-anchor case R3-1 was filed about — the identical defect, mirrored.
+    // `reportOnly` counts without emitting: no edge, no inference, no change to
+    // what the opt-out protects.
+    // PRECISE first (R3-5). A call result's return shape names WHICH producer a
+    // receiver holds, so it answers exactly the case name inference must refuse:
+    // several functions returning the same field name. Sites it resolves are
+    // added to the skip set, so the fallback below never second-guesses them.
+    const sharedPropertyIndex = input.prebuiltPropertyNameIndex ?? buildPropertyNameIndex(graph);
+    probeEmit('imported-values-end', `skipSites=${uniqueNameSkipSites.size}`);
+    const answeredAfterReceiverPass = new Set<string>();
+    const returnShapeMembers = callableFlowOnly
+      ? { emitted: 0, memberNotOnShape: 0 }
+      : emitReturnShapeMemberAccesses(
+          graph,
+          indexes,
+          emitParsedFiles,
+          postHeritageNodeLookup,
+          uniqueNameSkipSites,
+          sharedPropertyIndex,
+          uniqueNameSkipSites,
+          answeredAfterReceiverPass,
+        );
 
-  const nameFallbackDisabled = provider.fieldFallbackOnMethodLookup === false;
-  const uniqueNameProperties = callableFlowOnly
-    ? {
-        emitted: 0,
-        ambiguous: 0,
-        narrowed: 0,
-        ambiguousNames: [],
-        crossLanguageOnly: 0,
-        crossLanguageOnlyNames: [],
-      }
-    : emitUniqueNamePropertyAccesses(
-        graph,
-        indexes,
-        emitParsedFiles,
-        postHeritageNodeLookup,
-        uniqueNameSkipSites,
-        finalized,
-        sharedPropertyIndex,
-        nameFallbackDisabled,
-        answeredAfterReceiverPass,
-        provider.excludeEnumMembersFromNameFallback === true,
-      );
-  withdrawAnsweredReceiverDrops(resolutionOutcomes, answeredAfterReceiverPass);
-  probeEmit('properties-end', `outcomes=${resolutionOutcomes.length}`);
+    const nameFallbackDisabled = provider.fieldFallbackOnMethodLookup === false;
+    const uniqueNameProperties = callableFlowOnly
+      ? {
+          emitted: 0,
+          ambiguous: 0,
+          narrowed: 0,
+          ambiguousNames: [],
+          crossLanguageOnly: 0,
+          crossLanguageOnlyNames: [],
+        }
+      : emitUniqueNamePropertyAccesses(
+          graph,
+          indexes,
+          emitParsedFiles,
+          postHeritageNodeLookup,
+          uniqueNameSkipSites,
+          finalized,
+          sharedPropertyIndex,
+          nameFallbackDisabled,
+          answeredAfterReceiverPass,
+          provider.excludeEnumMembersFromNameFallback === true,
+        );
+    withdrawAnsweredReceiverDrops(resolutionOutcomes, answeredAfterReceiverPass);
+    probeEmit('properties-end', `outcomes=${resolutionOutcomes.length}`);
 
-  // value-ref registrations (#2437): USES edges at the registration sites
-  // plus field-based dispatch — synthesized CALLS from member-call sites to
-  // functions registered under the same property key. This runs after the
-  // ordinary precise passes but before callable-value-flow: property-dispatched
-  // wrapper calls must populate the callee accumulator before actual→formal
-  // propagation. `graph.addRelationship` remains first-write-wins, so precise
-  // edges already emitted for a site retain ownership.
-  const propertyDispatch = callableFlowOnly
-    ? {
-        usesEmitted: 0,
-        callsEmitted: 0,
-        skippedKeys: 0,
-        skippedKeyNames: [] as readonly string[],
-      }
-    : emitPropertyDispatchCalls(
-        graph,
-        indexes,
-        emitParsedFiles,
-        postHeritageNodeLookup,
-        readonlyModel,
-        calleeIdAccumulator,
-        // Same provider hook the receiver-bound pass consults for a namespace
-        // member (Case 1). Without it a hub module's re-exported callable
-        // resolves when CALLED and declines when REGISTERED.
-        provider.namespaceExportsIncludeImportedNames === true,
-        {
-          receiverPaths: provider.namespaceReceiverPaths,
-          bindingIdentity: provider.namespaceBindingIdentity,
-          skipEnclosingClasses: provider.namespaceSkipsEnclosingClasses,
-          moduleFileExists: (filePath) => indexes.moduleScopes.get(filePath) !== undefined,
-          isBuiltInName: provider.languageProvider.isBuiltInName,
-          externalReceiverNames: provider.languageProvider.externalReceiverNames,
-        },
-        recordSourceBinding,
-      );
+    // value-ref registrations (#2437): USES edges at the registration sites
+    // plus field-based dispatch — synthesized CALLS from member-call sites to
+    // functions registered under the same property key. This runs after the
+    // ordinary precise passes but before callable-value-flow: property-dispatched
+    // wrapper calls must populate the callee accumulator before actual→formal
+    // propagation. `graph.addRelationship` remains first-write-wins, so precise
+    // edges already emitted for a site retain ownership.
+    const propertyDispatch = callableFlowOnly
+      ? {
+          usesEmitted: 0,
+          callsEmitted: 0,
+          skippedKeys: 0,
+          skippedKeyNames: [] as readonly string[],
+        }
+      : emitPropertyDispatchCalls(
+          graph,
+          indexes,
+          emitParsedFiles,
+          postHeritageNodeLookup,
+          readonlyModel,
+          calleeIdAccumulator,
+          // Same provider hook the receiver-bound pass consults for a namespace
+          // member (Case 1). Without it a hub module's re-exported callable
+          // resolves when CALLED and declines when REGISTERED.
+          provider.namespaceExportsIncludeImportedNames === true,
+          {
+            receiverPaths: provider.namespaceReceiverPaths,
+            bindingIdentity: provider.namespaceBindingIdentity,
+            skipEnclosingClasses: provider.namespaceSkipsEnclosingClasses,
+            moduleFileExists: (filePath) => indexes.moduleScopes.get(filePath) !== undefined,
+            isBuiltInName: provider.languageProvider.isBuiltInName,
+            externalReceiverNames: provider.languageProvider.externalReceiverNames,
+          },
+          recordSourceBinding,
+        );
+    return {
+      emitted: refLookup.emitted,
+      skipped: refLookup.skipped,
+      importedValueRefs,
+      returnShapeMembers,
+      uniqueNameProperties,
+      propertyDispatch,
+    };
+  });
   if (propertyDispatch.skippedKeys > 0) {
     // Never drop dispatch coverage silently: a hook table larger than the
     // fan-out cap means member calls through those keys get no synthesized
@@ -2177,26 +2197,28 @@ export function runScopeResolution(
           unmatchedInvokes: 0,
           iterations: 0,
         }
-      : emitCallableValueFlow({
-          graph,
-          scopes: indexes,
-          parsedFiles: emitParsedFiles,
-          nodeLookup: postHeritageNodeLookup,
-          calleeIds: calleeIdAccumulator,
-          language: provider.language,
-          collapseByCallerTarget: provider.collapseMemberCallsByCallerTarget === true,
-          isCallableValueTarget: provider.isCallableValueTarget,
-          hasFileLocalCallableLinkage: provider.hasFileLocalCallableLinkage,
-          qualifiedTypeLookupSpelling: provider.qualifiedTypeLookupSpelling,
-          isNamespaceMemberVisible: provider.isNamespaceMemberVisible,
-          deferredIndirectSites,
-          callSignaturesBySite: deferredIndirectCollection.callSignaturesBySite,
-          onWarn: (warning) =>
-            logger.warn(
-              warning,
-              'callable-value-flow: candidate set exceeded the cap; no partial CALLS emitted',
-            ),
-        });
+      : withCachedNameLookups(indexes, () =>
+          emitCallableValueFlow({
+            graph,
+            scopes: indexes,
+            parsedFiles: emitParsedFiles,
+            nodeLookup: postHeritageNodeLookup,
+            calleeIds: calleeIdAccumulator,
+            language: provider.language,
+            collapseByCallerTarget: provider.collapseMemberCallsByCallerTarget === true,
+            isCallableValueTarget: provider.isCallableValueTarget,
+            hasFileLocalCallableLinkage: provider.hasFileLocalCallableLinkage,
+            qualifiedTypeLookupSpelling: provider.qualifiedTypeLookupSpelling,
+            isNamespaceMemberVisible: provider.isNamespaceMemberVisible,
+            deferredIndirectSites,
+            callSignaturesBySite: deferredIndirectCollection.callSignaturesBySite,
+            onWarn: (warning) =>
+              logger.warn(
+                warning,
+                'callable-value-flow: candidate set exceeded the cap; no partial CALLS emitted',
+              ),
+          }),
+        );
   probeEmit('callable-flow-end', `iterations=${callableValueFlow.iterations}`);
   const onDemandImportTargets = provider.onDemandImportTargets;
   const importSources =

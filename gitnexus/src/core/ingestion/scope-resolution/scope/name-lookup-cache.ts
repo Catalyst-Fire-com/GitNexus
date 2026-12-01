@@ -3,6 +3,7 @@ import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexe
 
 interface LookupCache {
   readonly byName: Map<string, Map<ScopeId, ScopeId>>;
+  readonly rootAbsent: Map<string, Set<ScopeId>>;
   readonly callerStarts: Map<ScopeId, ScopeId>;
   readonly callerChildren: Map<ScopeId, readonly ScopeId[]>;
   entries: number;
@@ -18,6 +19,7 @@ export function withCachedNameLookups<T>(scopes: ScopeResolutionIndexes, read: (
   const previous = caches.get(scopes);
   caches.set(scopes, {
     byName: new Map(),
+    rootAbsent: new Map(),
     callerStarts: new Map(),
     callerChildren: new Map(),
     entries: 0,
@@ -81,6 +83,52 @@ export function cachedCallerLookupStart(start: ScopeId, scopes: ScopeResolutionI
   return id;
 }
 
+function scopeHasFact(
+  id: ScopeId,
+  scope: NonNullable<ReturnType<ScopeResolutionIndexes['scopeTree']['getScope']>>,
+  name: string,
+  scopes: ScopeResolutionIndexes,
+): boolean {
+  if (
+    scope.bindings.has(name) ||
+    scope.typeBindings.has(name) ||
+    scope.lexicalNames?.has(name) ||
+    scope.ownsReceivers?.has(name) ||
+    nameClaimsFor(scope, name).length > 0 ||
+    (scope.imports.length > 0 && scopeImportsForName(scope.imports, name).length > 0) ||
+    scopes.bindings.get(id)?.has(name) ||
+    scopes.bindingAugmentations.get(id)?.has(name) ||
+    scopes.accessibleNamespacesByScope?.has(id) ||
+    scopes.namespaceLookupTiersByScope?.has(id)
+  ) {
+    return true;
+  }
+  const edgeImports = scopes.imports.edgesAt(id);
+  return (
+    edgeImports !== undefined &&
+    edgeImports !== scope.imports &&
+    edgeImports.length > 0 &&
+    scopeImportsForName(edgeImports, name).length > 0
+  );
+}
+
+/** True when `start` is a cached root scope with no facts at all for `name`. */
+export function isCachedAbsentRoot(
+  start: ScopeId,
+  name: string,
+  scopes: ScopeResolutionIndexes,
+  skipEnclosingClasses = false,
+): boolean {
+  const cache = caches.get(scopes);
+  if (cache === undefined || skipEnclosingClasses || scopes.workspaceFqnBindings?.has(name))
+    return false;
+  if (cache.rootAbsent.get(name)?.has(start) !== true) return false;
+  // Touch the root scope once so scope-read parity stays exact while skipping
+  // bindingsAt/importsFor/nameClaimsFor at an empty module root.
+  const scope = scopes.scopeTree.getScope(start);
+  return scope !== undefined && scope.parent === null && scope.lookupPolicy === undefined;
+}
+
 /** Path-compress scopes with no possible fact for this spelling. This caches
  * navigation only; ownership, source-position filtering and targets still go
  * through lookupLexicalName. Both lexical and finalized imports can bind a
@@ -104,6 +152,7 @@ export function cachedNameLookupStart(
   const path: ScopeId[] = [];
   const seen = new Set<ScopeId>();
   let id = start;
+  let rootAbsentHit = false;
   while (true) {
     const cached = byScope?.get(id);
     if (cached !== undefined) {
@@ -115,23 +164,19 @@ export function cachedNameLookupStart(
     const scope = scopes.scopeTree.getScope(id);
     if (scope === undefined || scope.kind === 'Object' || scope.lookupPolicy !== undefined)
       return start;
-    if (
-      scope.parent === null ||
-      scope.bindings.has(name) ||
-      scope.typeBindings.has(name) ||
-      scope.lexicalNames?.has(name) ||
-      scope.ownsReceivers?.has(name) ||
-      nameClaimsFor(scope, name).length > 0 ||
-      scopeImportsForName(scope.imports, name).length > 0 ||
-      scopeImportsForName(scopes.imports.edgesAt(id) ?? scope.imports, name).length > 0 ||
-      scopes.bindings.get(id)?.has(name) ||
-      scopes.bindingAugmentations.get(id)?.has(name) ||
-      scopes.accessibleNamespacesByScope?.has(id) ||
-      scopes.namespaceLookupTiersByScope?.has(id)
-    )
+    const hasFact = scopeHasFact(id, scope, name, scopes);
+    if (hasFact) break;
+    if (scope.parent === null) {
+      rootAbsentHit = true;
       break;
+    }
     path.push(id);
     id = scope.parent;
+  }
+  if (rootAbsentHit) {
+    let absentSet = cache.rootAbsent.get(name);
+    if (absentSet === undefined) cache.rootAbsent.set(name, (absentSet = new Set()));
+    absentSet.add(id);
   }
   // Terminal scopes need no shortcut. Avoid retaining an empty map for each
   // distinct spelling when every lookup already starts at such a scope.
