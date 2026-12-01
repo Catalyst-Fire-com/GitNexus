@@ -341,6 +341,7 @@ export const processProcesses = async (
   onProgress?.(`Creating ${limitedTraces.length} process nodes...`, 80);
 
   // Step 5: Create process nodes
+  const entryTargetLabels = buildEntryTargetLabels(knowledgeGraph);
   const processes: ProcessNode[] = [];
   const steps: ProcessStep[] = [];
   const usedProcessIds = new Set<string>();
@@ -361,12 +362,14 @@ export const processProcesses = async (
     const processType: 'intra_community' | 'cross_community' =
       communities.length > 1 ? 'cross_community' : 'intra_community';
 
-    // Generate label
+    // Generate label: use route path / `tool:<name>` when the entry handler serves a single target.
     const entryNode = knowledgeGraph.getNode(entryPointId);
     const terminalNode = knowledgeGraph.getNode(terminalId);
     const entryName = entryNode?.properties.name || 'Unknown';
     const terminalName = terminalNode?.properties.name || 'Unknown';
-    const heuristicLabel = `${capitalize(entryName)} → ${capitalize(terminalName)}`;
+    const targets = entryTargetLabels.get(entryPointId);
+    const entryLabel = targets && targets.size === 1 ? [...targets][0] : capitalize(entryName);
+    const heuristicLabel = `${entryLabel} → ${capitalize(terminalName)}`;
 
     const processId = stableProcessId(entryPointId, terminalId, entryName, usedProcessIds);
 
@@ -502,6 +505,37 @@ const buildReverseCallsGraph = (graph: KnowledgeGraph): AdjacencyList => {
  * traced is `maxEntryPointCandidates` (default 200) — see
  * `ProcessTruncationStats.entryPointCandidatesDropped`.
  */
+/** Collects Route path / `tool:<name>` labels owned by each handler symbol. */
+const buildEntryTargetLabels = (graph: KnowledgeGraph): Map<string, Set<string>> => {
+  const labels = new Map<string, Set<string>>();
+  const record = (symbolId: string, label: string): void => {
+    if (!symbolId || !label) return;
+    let set = labels.get(symbolId);
+    if (!set) {
+      set = new Set<string>();
+      labels.set(symbolId, set);
+    }
+    set.add(label);
+  };
+  graph.forEachRelationshipFields((sourceId, targetId, type) => {
+    if (type !== 'HANDLES_ROUTE' && type !== 'HANDLES_TOOL') return;
+    const target = graph.getNode(targetId);
+    const name = target?.properties.name ? String(target.properties.name) : '';
+    if (!name) return;
+    if (type === 'HANDLES_ROUTE' && target?.label === 'Route') {
+      record(sourceId, name);
+    } else if (type === 'HANDLES_TOOL' && target?.label === 'Tool') {
+      record(sourceId, `tool:${name}`);
+    }
+  });
+  for (const node of graph.iterNodes()) {
+    if (node.label === 'Route' && node.properties.handlerSymbolId && node.properties.name) {
+      record(String(node.properties.handlerSymbolId), String(node.properties.name));
+    }
+  }
+  return labels;
+};
+
 const findEntryPoints = (
   graph: KnowledgeGraph,
   reverseCallsEdges: AdjacencyList,

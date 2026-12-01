@@ -1598,3 +1598,121 @@ describe('trace subsumption matches whole steps only (#2894)', () => {
     expect(kept.map((t) => t.join('->'))).toEqual(['A->B->C']);
   });
 });
+
+describe('route and tool entry flow labels', () => {
+  const addFn = (
+    graph: ReturnType<typeof createKnowledgeGraph>,
+    id: string,
+    name: string,
+    filePath: string,
+  ) => {
+    graph.addNode({
+      id,
+      label: 'Function',
+      properties: { name, filePath, startLine: 1, endLine: 10, isExported: true },
+    });
+  };
+
+  const addCall = (
+    graph: ReturnType<typeof createKnowledgeGraph>,
+    sourceId: string,
+    targetId: string,
+  ) => {
+    graph.addRelationship({
+      id: `calls:${sourceId}->${targetId}`,
+      sourceId,
+      targetId,
+      type: 'CALLS',
+      confidence: 1.0,
+      reason: '',
+    });
+  };
+
+  it('labels single-route and tool entry flows after their route path or tool:<name>, while multi-route dispatchers keep function names', async () => {
+    const graph = createKnowledgeGraph();
+    addFn(graph, 'fn:personScreen', 'handlePersonScreen', 'src/worker.ts');
+    addFn(graph, 'fn:saveToDb', 'saveToDb', 'src/db.ts');
+    addCall(graph, 'fn:personScreen', 'fn:saveToDb');
+    graph.addNode({
+      id: 'route:/api/person-screen',
+      label: 'Route',
+      properties: {
+        name: '/api/person-screen',
+        filePath: 'src/worker.ts',
+        handlerSymbolId: 'fn:personScreen',
+      },
+    });
+    graph.addRelationship({
+      id: 'hr:personScreen',
+      sourceId: 'fn:personScreen',
+      targetId: 'route:/api/person-screen',
+      type: 'HANDLES_ROUTE',
+      confidence: 1.0,
+      reason: 'dispatch-guard-route',
+    });
+
+    addFn(graph, 'fn:familyTool', 'handleFamilyTool', 'src/tools/family.ts');
+    addFn(graph, 'fn:readTree', 'readTree', 'src/tree.ts');
+    addCall(graph, 'fn:familyTool', 'fn:readTree');
+    graph.addNode({
+      id: 'tool:family',
+      label: 'Tool',
+      properties: { name: 'family', filePath: 'src/tools/family.ts' },
+    });
+    graph.addRelationship({
+      id: 'ht:family',
+      sourceId: 'fn:familyTool',
+      targetId: 'tool:family',
+      type: 'HANDLES_TOOL',
+      confidence: 1.0,
+      reason: 'mcp-tool',
+    });
+
+    addFn(graph, 'fn:routeRequest', 'routeRequest', 'src/worker.ts');
+    addFn(graph, 'fn:sendJson', 'sendJson', 'src/http.ts');
+    addCall(graph, 'fn:routeRequest', 'fn:sendJson');
+    graph.addNode({
+      id: 'route:/a',
+      label: 'Route',
+      properties: { name: '/a', filePath: 'src/worker.ts' },
+    });
+    graph.addNode({
+      id: 'route:/b',
+      label: 'Route',
+      properties: { name: '/b', filePath: 'src/worker.ts' },
+    });
+    graph.addRelationship({
+      id: 'hr:routeA',
+      sourceId: 'fn:routeRequest',
+      targetId: 'route:/a',
+      type: 'HANDLES_ROUTE',
+      confidence: 1.0,
+      reason: 'dispatch-guard-route',
+    });
+    graph.addRelationship({
+      id: 'hr:routeB',
+      sourceId: 'fn:routeRequest',
+      targetId: 'route:/b',
+      type: 'HANDLES_ROUTE',
+      confidence: 1.0,
+      reason: 'dispatch-guard-route',
+    });
+
+    const memberships: CommunityMembership[] = [
+      { nodeId: 'fn:personScreen', communityId: 'c1' },
+      { nodeId: 'fn:saveToDb', communityId: 'c1' },
+      { nodeId: 'fn:familyTool', communityId: 'c2' },
+      { nodeId: 'fn:readTree', communityId: 'c2' },
+      { nodeId: 'fn:routeRequest', communityId: 'c3' },
+      { nodeId: 'fn:sendJson', communityId: 'c3' },
+    ];
+
+    const result = await processProcesses(graph, memberships, undefined, { minSteps: 2 });
+    const labelFor = (entryId: string) =>
+      result.processes.find((p) => p.entryPointId === entryId)?.heuristicLabel;
+
+    expect(labelFor('fn:personScreen')).toBe('/api/person-screen → SaveToDb');
+    expect(labelFor('fn:familyTool')).toBe('tool:family → ReadTree');
+    expect(labelFor('fn:routeRequest')).toBe('RouteRequest → SendJson');
+  });
+});

@@ -87,7 +87,7 @@ describe('stable community identity', () => {
             `fn:${group}${i}`,
             `${group}${i}`,
             'Function',
-            genericLabels ? 'src/flow.ts' : `src/${group}/flow.ts`,
+            genericLabels ? 'src/index.ts' : `src/${group}/flow.ts`,
           ),
         );
       }
@@ -805,5 +805,40 @@ describe('community membership integrity', () => {
       { nodeId: 'fn:b', communityId: 'comm_6f8deabedc1a' },
     ]);
     expect(result.stats).toMatchObject({ totalCommunities: 2, nodesProcessed: 2 });
+  });
+
+  it('names flat src/ communities after dominant file stems before falling back to Cluster_<hash>', async () => {
+    const graph = createKnowledgeGraph();
+    // Cluster 1: majority (>= 50%) in card-drawn.ts -> single dominant stem
+    graph.addNode(makeNode('fn:cd1', 'cardDrawn', 'Function', 'af/src/card-drawn.ts'));
+    graph.addNode(makeNode('fn:cd2', 'freshRef', 'Function', 'af/src/card-drawn.ts'));
+    graph.addNode(makeNode('fn:cd3', 'funnelStep', 'Function', 'af/src/funnel.ts'));
+    graph.addRelationship(makeRel('cd1->cd2', 'fn:cd1', 'fn:cd2'));
+    graph.addRelationship(makeRel('cd1->cd3', 'fn:cd1', 'fn:cd3'));
+
+    // Cluster 2: 5-node densely connected group across 3 stems -> top two stems joined with '+'
+    graph.addNode(makeNode('fn:fi1', 'alphaIndex', 'Function', 'af/src/find-index.ts'));
+    graph.addNode(makeNode('fn:fi2', 'betaIndex', 'Function', 'af/src/find-index.ts'));
+    graph.addNode(makeNode('fn:fn1', 'gammaNamed', 'Function', 'af/src/find-named.ts'));
+    graph.addNode(makeNode('fn:fn2', 'deltaNamed', 'Function', 'af/src/find-named.ts'));
+    graph.addNode(makeNode('fn:fo1', 'epsilonOther', 'Function', 'af/src/find-extra.ts'));
+    const ids = ['fn:fi1', 'fn:fi2', 'fn:fn1', 'fn:fn2', 'fn:fo1'];
+    for (let i = 0; i < ids.length; i++) {
+      for (let j = i + 1; j < ids.length; j++) {
+        graph.addRelationship(makeRel(`${ids[i]}->${ids[j]}`, ids[i], ids[j]));
+      }
+    }
+
+    const result = await processCommunities(graph, undefined, {
+      engine: 'graphology',
+      resolution: 0.1,
+    });
+    const communityFor = (nodeId: string) => {
+      const cid = result.memberships.find((m) => m.nodeId === nodeId)?.communityId;
+      return result.communities.find((c) => c.id === cid)?.heuristicLabel;
+    };
+
+    expect(communityFor('fn:cd1')).toBe('card-drawn');
+    expect(communityFor('fn:fi1')).toBe('find-index+find-named');
   });
 });

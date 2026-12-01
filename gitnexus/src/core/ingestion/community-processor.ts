@@ -912,8 +912,46 @@ const generateHeuristicLabel = (
     }
   }
 
+  // Fallback for flat `src/` codebases: name after the dominant source file stem(s).
+  const fileLabel = dominantFileStemLabel(memberIds, graph);
+  if (fileLabel) return fileLabel;
+
   // Last resort: generic name with community ID for uniqueness
   return `Cluster_${communityId.slice('comm_'.length)}`;
+};
+
+const GENERIC_FILE_STEMS: ReadonlySet<string> = new Set([
+  'index',
+  'main',
+  'mod',
+  'init',
+  '__init__',
+  'types',
+  'utils',
+  'helpers',
+  'common',
+  'shared',
+  'constants',
+  'lib',
+  'core',
+]);
+
+/** Summarizes a community by its 1-2 most frequent non-generic file stems. */
+const dominantFileStemLabel = (memberIds: string[], graph: GraphInstance): string | undefined => {
+  if (memberIds.length === 0) return undefined;
+  const stemCounts = new Map<string, number>();
+  for (const nodeId of memberIds) {
+    const filePath: string = graph.getNodeAttribute(nodeId, 'filePath') || '';
+    const base = filePath.split('/').pop() ?? '';
+    const dot = base.lastIndexOf('.');
+    const stem = dot > 0 ? base.slice(0, dot) : base;
+    if (!stem || GENERIC_FILE_STEMS.has(stem.toLowerCase())) continue;
+    stemCounts.set(stem, (stemCounts.get(stem) ?? 0) + 1);
+  }
+  if (stemCounts.size === 0) return undefined;
+  const sorted = [...stemCounts.entries()].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]));
+  if (sorted.length === 1 || sorted[0][1] * 2 >= memberIds.length) return sorted[0][0];
+  return `${sorted[0][0]}+${sorted[1][0]}`;
 };
 
 /**
