@@ -499,12 +499,17 @@ describe('SDK tool registration extraction', () => {
       const server = new McpServer({ name: 'example', version: '2' });
       server.registerTool('inline_arrow', { description: 'Arrow' }, async (args) => ({ args }));
       server.registerTool('inline_fn', { description: 'Fn' }, function () { return {}; });
+      server.registerTool('named_inline_fn', { description: 'NamedFn' }, async function personTool() { return {}; });
     `);
     const arrowNode = tree.rootNode.descendantsOfType('arrow_function')[0];
-    const fnExprNode = tree.rootNode.descendantsOfType('function_expression')[0];
+    const anonFnExprNode = tree.rootNode.descendantsOfType('function_expression')[0];
+    const namedFnExprName = tree.rootNode
+      .descendantsOfType('function_expression')[1]
+      .childForFieldName('name')!;
     const bindings = new Map([
       [arrowNode.id, 'Function:src/server.ts:fn_4_0#0'],
-      [fnExprNode.id, 'Function:src/server.ts:fn_5_0#0'],
+      [anonFnExprNode.id, 'Function:src/server.ts:fn_5_0#0'],
+      [namedFnExprName.id, 'Function:src/server.ts:personTool#0'],
     ]);
     expect(
       extractToolDefinitions(tree, 'src/server.ts', 0, bindings).map((tool) => [
@@ -514,6 +519,7 @@ describe('SDK tool registration extraction', () => {
     ).toEqual([
       ['inline_arrow', 'Function:src/server.ts:fn_4_0#0'],
       ['inline_fn', 'Function:src/server.ts:fn_5_0#0'],
+      ['named_inline_fn', 'Function:src/server.ts:personTool#0'],
     ]);
   });
 });

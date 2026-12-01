@@ -292,7 +292,10 @@ function handlerNodeId(
   callableBindings: ReadonlyMap<number, string> | undefined,
 ): string | undefined {
   if (node.type === 'arrow_function' || node.type === 'function_expression') {
-    return callableBindings?.get(node.id);
+    const fnName = node.childForFieldName('name');
+    return (
+      callableBindings?.get(node.id) ?? (fnName ? callableBindings?.get(fnName.id) : undefined)
+    );
   }
   if (node.type !== 'identifier') return undefined;
   const binding = lookup(scope, node.text);
