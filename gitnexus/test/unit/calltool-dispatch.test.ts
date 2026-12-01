@@ -2882,8 +2882,8 @@ describe('LocalBackend.callTool', () => {
   });
 
   it.each([
-    { missing: ['unverifiedConsumers'], calls: 3 },
-    { missing: ['unverifiedConsumers', 'runtimeConfirmed'], calls: 4 },
+    { missing: ['unverifiedConsumers'], calls: 4 },
+    { missing: ['unverifiedConsumers', 'runtimeConfirmed'], calls: 5 },
   ])('route_map falls back for Route schemas without $missing', async ({ missing, calls }) => {
     for (const property of missing) {
       vi.mocked(executeParameterized).mockRejectedValueOnce(
@@ -2896,9 +2896,77 @@ describe('LocalBackend.callTool', () => {
 
     const result = await backend.callTool('route_map', { route: '/legacy' });
 
-    // One Route query per older schema, then the linked-flow batch.
+    // One Route query per older schema, then linked-flow + handler-detail batches.
     expect(executeParameterized).toHaveBeenCalledTimes(calls);
     expect(result.routes[0].runtimeEvidence).toEqual({ confirmed: false });
+  });
+
+  it('route_map attaches handlerSymbol, ranked callees without closures, deduped flows, and clean consumer via names', async () => {
+    vi.mocked(executeParameterized)
+      .mockResolvedValueOnce([
+        {
+          ...verbRow('GET', '/api/names', 'af/src/worker.ts'),
+          consumerName: 'Names.tsx',
+          consumerFile: 'af/site/src/Names.tsx',
+          fetchReason:
+            'fetch-url-match|fetches:2|via:Function:af/site/src/Names.tsx:Names.fn@475:12|via:Function:af/site/src/Names.tsx:Names',
+        },
+      ])
+      .mockResolvedValueOnce([
+        { sourceId: 'Route:GET /api/names', name: '/api/names → KvGet' },
+        { sourceId: 'Route:GET /api/names', name: '/api/names → KvGet' },
+        { sourceId: 'Route:GET /api/names', name: '/api/names → Call' },
+      ])
+      .mockResolvedValueOnce([
+        {
+          routeId: 'Route:GET /api/names',
+          handlerId: 'Function:af/src/worker.ts:handleNames',
+          handlerName: 'handleNames',
+          handlerFile: 'af/src/worker.ts',
+          startLine: 2120,
+          endLine: 2180,
+        },
+      ])
+      .mockResolvedValueOnce([
+        {
+          handlerId: 'Function:af/src/worker.ts:handleNames',
+          calleeId: 'Function:af/src/worker.ts:handleNames.fine@2123:2',
+          calleeName: 'fine',
+          calleeFile: 'af/src/worker.ts',
+          downstream: 0,
+        },
+        {
+          handlerId: 'Function:af/src/worker.ts:handleNames',
+          calleeId: 'Function:af/src/vault-manifest.ts:ledgerManifest',
+          calleeName: 'ledgerManifest',
+          calleeFile: 'af/src/vault-manifest.ts',
+          downstream: 3,
+        },
+        {
+          handlerId: 'Function:af/src/worker.ts:handleNames',
+          calleeId: 'Function:af/src/worker-r2-routes.ts:namesDirect',
+          calleeName: 'namesDirect',
+          calleeFile: 'af/src/worker-r2-routes.ts',
+          downstream: 7,
+        },
+      ]);
+
+    const result = await backend.callTool('route_map', { route: '/api/names' });
+    const entry = result.routes[0];
+    expect(entry.handler).toBe('af/src/worker.ts');
+    expect(entry.handlerSymbol).toEqual({
+      name: 'handleNames',
+      filePath: 'af/src/worker.ts',
+      startLine: 2120,
+      endLine: 2180,
+    });
+    expect(entry.callees).toEqual([
+      { name: 'namesDirect', filePath: 'af/src/worker-r2-routes.ts', downstream: 7 },
+      { name: 'ledgerManifest', filePath: 'af/src/vault-manifest.ts', downstream: 3 },
+    ]);
+    expect(entry.flows).toEqual(['/api/names → KvGet', '/api/names → Call']);
+    expect(entry.consumers[0].via).toEqual(['Names']);
+    expect(entry.consumers[0].viaSymbolIds).toBeUndefined();
   });
 
   it('shape_check surfaces each route method', async () => {

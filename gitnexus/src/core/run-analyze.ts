@@ -3393,10 +3393,16 @@ async function runFullAnalysisInner(
   await ensureWritableStorage();
   // A forced rebuild reads the old graph only to carry embeddings over; with
   // none to carry, copying the shared graph would be thrown away unread.
+  // On POSIX, full rebuilds stage via `useAtomicSwap` (.staging.<uuid>) and
+  // keep the shared commit graph readable on disk until publication instead of
+  // clearing `meta.graphPath` upfront (which leaves readers seeing not-indexed
+  // if the rebuild is interrupted or in flight).
   const forcedRebuildReadsOldGraph =
     resumeEmbeddingCheckpoint ||
     _deriveEmbeddingMode(options, existingMeta?.stats?.embeddings ?? 0).shouldLoadCache;
-  await ensurePrivateGraph(!options.force || forcedRebuildReadsOldGraph);
+  if (!(options.force && !forcedRebuildReadsOldGraph && process.platform !== 'win32')) {
+    await ensurePrivateGraph(!options.force || forcedRebuildReadsOldGraph);
+  }
   if (existingMeta?.graphPath !== path.basename(lbugPath)) delete existingMeta?.graphPath;
   // Checkpoint 1, final read: a graph copy that just failed forces the rebuild
   // before the embedding plan, the parse cache, and the emit mode are decided.

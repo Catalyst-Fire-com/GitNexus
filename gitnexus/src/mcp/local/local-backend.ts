@@ -10712,6 +10712,121 @@ export class LocalBackend {
   }
 
   /**
+   * Batch-fetch named handler symbols (excluding File nodes) and their ranked
+   * first-hop callees for a set of routes. Best-effort: swallows DB errors so
+   * older/sparse graphs keep returning base route_map fields.
+   */
+  private async fetchRouteHandlerDetailsBatch(
+    repoId: string,
+    routeIds: string[],
+  ): Promise<
+    Map<
+      string,
+      {
+        handlerSymbol: { name: string; filePath: string; startLine: number; endLine: number };
+        callees: Array<{ name: string; filePath: string; downstream: number }>;
+      }
+    >
+  > {
+    const out = new Map<
+      string,
+      {
+        handlerSymbol: { name: string; filePath: string; startLine: number; endLine: number };
+        callees: Array<{ name: string; filePath: string; downstream: number }>;
+      }
+    >();
+    if (routeIds.length === 0) return out;
+    try {
+      const handlerRows = await executeParameterized(
+        repoId,
+        `
+        MATCH (h)-[r:CodeRelation]->(n:Route)
+        WHERE r.type = 'HANDLES_ROUTE'
+          AND list_contains($routeIds, n.id)
+          AND NOT h.id STARTS WITH 'File:'
+        RETURN n.id AS routeId, h.id AS handlerId, h.name AS handlerName,
+               h.filePath AS handlerFile, h.startLine AS startLine, h.endLine AS endLine
+      `,
+        { routeIds },
+      );
+      const handlerByRoute = new Map<
+        string,
+        {
+          handlerId: string;
+          handlerSymbol: { name: string; filePath: string; startLine: number; endLine: number };
+        }
+      >();
+      const handlerIds = new Set<string>();
+      for (const row of handlerRows) {
+        const routeId = row.routeId ?? row[0];
+        const handlerId = row.handlerId ?? row[1];
+        const name = row.handlerName ?? row[2];
+        const filePath = row.handlerFile ?? row[3];
+        const startLine = Number(row.startLine ?? row[4] ?? 0);
+        const endLine = Number(row.endLine ?? row[5] ?? 0);
+        if (!routeId || !handlerId || !name || !filePath || handlerByRoute.has(routeId)) continue;
+        handlerByRoute.set(routeId, {
+          handlerId,
+          handlerSymbol: { name, filePath, startLine, endLine },
+        });
+        handlerIds.add(handlerId);
+      }
+
+      const calleesByHandler = new Map<
+        string,
+        Map<string, { name: string; filePath: string; downstream: number }>
+      >();
+      if (handlerIds.size > 0 && handlerIds.size <= 25) {
+        try {
+          const calleeRows = await executeParameterized(
+            repoId,
+            `
+            MATCH (h)-[r:CodeRelation]->(callee)
+            WHERE r.type = 'CALLS' AND list_contains($handlerIds, h.id)
+            OPTIONAL MATCH (callee)-[r2:CodeRelation]->(sub)
+            WHERE r2.type = 'CALLS'
+            RETURN h.id AS handlerId, callee.id AS calleeId, callee.name AS calleeName,
+                   callee.filePath AS calleeFile, count(DISTINCT sub) AS downstream
+          `,
+            { handlerIds: [...handlerIds] },
+          );
+          for (const row of calleeRows) {
+            const handlerId = row.handlerId ?? row[0];
+            const calleeId = row.calleeId ?? row[1];
+            const name = row.calleeName ?? row[2];
+            const filePath = row.calleeFile ?? row[3];
+            const downstream = Number(row.downstream ?? row[4] ?? 0);
+            if (!handlerId || !calleeId || !name || !filePath) continue;
+            // Skip nested/anonymous closures like `handleNames.fine@2123:2`.
+            if (calleeId.includes('@')) continue;
+            let byCallee = calleesByHandler.get(handlerId);
+            if (!byCallee) {
+              byCallee = new Map();
+              calleesByHandler.set(handlerId, byCallee);
+            }
+            const existing = byCallee.get(calleeId);
+            if (!existing || downstream > existing.downstream) {
+              byCallee.set(calleeId, { name, filePath, downstream });
+            }
+          }
+        } catch {
+          /* best-effort callee lookup */
+        }
+      }
+
+      for (const [routeId, { handlerId, handlerSymbol }] of handlerByRoute) {
+        const ranked = [...(calleesByHandler.get(handlerId)?.values() ?? [])]
+          .sort((a, b) => b.downstream - a.downstream || a.name.localeCompare(b.name))
+          .slice(0, 12);
+        out.set(routeId, { handlerSymbol, callees: ranked });
+      }
+    } catch {
+      /* best-effort handler symbol lookup */
+    }
+    return out;
+  }
+
+  /**
    * Callers of the requesting functions a route's FETCHES reasons name, one
    * CALLS hop up, keyed by the requesting function's id (#3644). One query for
    * every route in the report. `undefined` when the query fails, so the caller
@@ -10963,21 +11078,42 @@ export class LocalBackend {
       };
     }
 
-    const flowMap = await this.fetchLinkedFlowsBatch(
-      repo.lbugPath,
-      routes.map((r) => r.id),
-    );
+    const routeIds = routes.map((r) => r.id);
+    const [flowMap, handlerDetails] = await Promise.all([
+      this.fetchLinkedFlowsBatch(repo.lbugPath, routeIds),
+      this.fetchRouteHandlerDetailsBatch(repo.lbugPath, routeIds),
+    ]);
 
     return {
-      routes: routes.map((r) => ({
-        route: r.name,
-        method: r.method,
-        handler: r.filePath,
-        runtimeEvidence: routeRuntimeEvidence(r),
-        middleware: r.middleware || [],
-        consumers: r.consumers,
-        flows: flowMap.get(r.id) || [],
-      })),
+      routes: routes.map((r) => {
+        const detail = handlerDetails.get(r.id);
+        const consumers = r.consumers.map(({ viaSymbolIds, ...rest }) => {
+          if (!viaSymbolIds || viaSymbolIds.length === 0) return rest;
+          const via = [
+            ...new Set(
+              viaSymbolIds
+                .map((uid) => {
+                  const cleanUid = uid.replace(/@\d+:\d+.*$/, '');
+                  const sym = cleanUid.slice(cleanUid.lastIndexOf(':') + 1);
+                  return cleanUid.length !== uid.length ? sym.replace(/\.[^.]*$/, '') : sym;
+                })
+                .filter((name) => name.length > 0),
+            ),
+          ];
+          return via.length > 0 ? { ...rest, via } : rest;
+        });
+        return {
+          route: r.name,
+          method: r.method,
+          handler: r.filePath,
+          ...(detail?.handlerSymbol ? { handlerSymbol: detail.handlerSymbol } : {}),
+          ...(detail?.callees?.length ? { callees: detail.callees } : {}),
+          runtimeEvidence: routeRuntimeEvidence(r),
+          middleware: r.middleware || [],
+          consumers,
+          flows: [...new Set(flowMap.get(r.id) || [])],
+        };
+      }),
       total: routes.length,
     };
   }
