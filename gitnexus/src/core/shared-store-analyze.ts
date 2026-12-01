@@ -15,11 +15,13 @@
  * written after publish.
  */
 
+import { execFile } from 'child_process';
 import { createHash, randomUUID } from 'crypto';
 import { graphCompactionReason } from './incremental/compaction-policy.js';
 import { existsSync, constants as fsConstants } from 'fs';
 import fs from 'fs/promises';
 import path from 'path';
+import { promisify } from 'util';
 import { acquireIndexLock, requireExclusiveIndexLock } from '../storage/index-lock.js';
 import {
   commitDistanceToHead,
@@ -227,6 +229,31 @@ const exists = (p: string): Promise<boolean> =>
     () => false,
   );
 
+const execFileAsync = promisify(execFile);
+
+/**
+ * Copy a file using copy-on-write reflink where supported (`cp -c` on APFS/macOS
+ * where Node's `COPYFILE_FICLONE` returns ENOSYS, then `COPYFILE_FICLONE_FORCE`),
+ * falling back cleanly to a byte copy.
+ */
+export const copyOnWriteFile = async (source: string, dest: string): Promise<GraphCloneKind> => {
+  if (process.platform === 'darwin') {
+    try {
+      await execFileAsync('cp', ['-c', source, dest]);
+      return 'copy-on-write';
+    } catch {
+      await fs.rm(dest, { force: true }).catch(() => {});
+    }
+  }
+  try {
+    await fs.copyFile(source, dest, fsConstants.COPYFILE_FICLONE_FORCE);
+    return 'copy-on-write';
+  } catch {
+    await fs.copyFile(source, dest);
+    return 'copy';
+  }
+};
+
 /**
  * Copy a graph file to `dest` via a unique `lbug.new.<id>` temp (swept by the
  * slot lock if this process dies mid-copy), cloning copy-on-write where the
@@ -239,13 +266,7 @@ const exists = (p: string): Promise<boolean> =>
 const cloneGraphFile = async (source: string, dest: string): Promise<void> => {
   const tmp = `${dest}.new.${randomUUID()}`;
   try {
-    let kind: GraphCloneKind = 'copy-on-write';
-    try {
-      await fs.copyFile(source, tmp, fsConstants.COPYFILE_FICLONE_FORCE);
-    } catch {
-      kind = 'copy';
-      await fs.copyFile(source, tmp);
-    }
+    const kind = await copyOnWriteFile(source, tmp);
     await fs.rename(tmp, dest);
     await fs.writeFile(path.join(path.dirname(dest), GRAPH_CLONE_MARKER), kind);
   } catch (err) {

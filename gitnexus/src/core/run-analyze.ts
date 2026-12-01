@@ -98,6 +98,7 @@ import {
   deleteSpringAopEvidenceNodes,
   deleteSpringAutoConfigurationDeclarations,
   deleteSpringAutoConfigurationSyntheticClasses,
+  hasSpringAutoConfigurationSyntheticClasses,
   queryImportersBatch,
   loadFTSExtension,
   wipeLbugDbFiles,
@@ -213,6 +214,7 @@ import {
 } from '../storage/shared-store.js';
 import { LBUG_DIRECTORY } from '../storage/storage-constants.js';
 import {
+  copyOnWriteFile,
   ensurePrivateSharedGraph,
   leaveSharedStore,
   optedInSlotToLeave,
@@ -281,6 +283,7 @@ import {
   toProcessDetectionStamp,
   uncertifyProcessDetectionStamp,
 } from './ingestion/process-detection-budget.js';
+import { isSpringAutoConfigurationSyntheticClass } from './ingestion/frameworks/spring/auto-configuration.js';
 import { NODE_TABLES } from './lbug/schema.js';
 import {
   resolveParseCacheIdentity,
@@ -4083,10 +4086,10 @@ async function runFullAnalysisInner(
       // consolidated single-file live index.
       await wipeLbugDbFiles(buildPath);
       const copyStartedAt = Date.now();
-      await fs.copyFile(lbugPath, buildPath, fsConstants.COPYFILE_FICLONE);
+      const copyKind = await copyOnWriteFile(lbugPath, buildPath);
       log(
         `atomic-incremental: staged ${lbugPath} in ${Date.now() - copyStartedAt}ms ` +
-          '(copy-on-write requested; filesystem fallback is allowed); ' +
+          `(${copyKind}); ` +
           (await describeFileEvidence('staging copy', buildPath)),
       );
     }
@@ -4969,12 +4972,21 @@ async function runFullAnalysisInner(
           : undefined;
         // Graph-wide Spring synthetic Class nodes are DETACH DELETEd on this
         // branch even when Class is not in the write set
-        // (`deleteSpringAutoConfigurationSyntheticClasses`). Always include
-        // Class so class_fts is not live across that DML (#2589), including
-        // when the fresh graph no longer materializes the synthetics but the
-        // DB still holds them.
-        if (touchedFts) {
-          touchedFts.add('Class');
+        // (`deleteSpringAutoConfigurationSyntheticClasses`). Include Class
+        // whenever synthetic Class nodes exist in the DB or fresh graph so
+        // class_fts is never live across that DML (#2589), without rebuilding
+        // class_fts on non-Spring edits that never touch a Class.
+        if (touchedFts && !touchedFts.has('Class')) {
+          let hasSynthetic = false;
+          for (const node of pipelineResult.graph.iterNodes()) {
+            if (isSpringAutoConfigurationSyntheticClass(node)) {
+              hasSynthetic = true;
+              break;
+            }
+          }
+          if (hasSynthetic || (await hasSpringAutoConfigurationSyntheticClasses())) {
+            touchedFts.add('Class');
+          }
         }
         incrementalFtsRebuildTables = touchedFts;
         // MEMBER_OF / STEP_IN_PROCESS / ENTRY_POINT_OF edges hang off the nodes

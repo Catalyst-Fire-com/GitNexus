@@ -3699,6 +3699,35 @@ export const deleteGlobalResolutionEdges = () =>
   );
 
 /**
+ * Fast pre-check for whether the persisted DB holds any synthetic
+ * source-unavailable auto-configuration Class nodes so incremental FTS narrowing
+ * can skip dropping/rebuilding Class.class_fts when none exist.
+ */
+export const hasSpringAutoConfigurationSyntheticClasses = async (): Promise<boolean> => {
+  const c = conn;
+  if (!c) {
+    throw new Error('LadybugDB not initialized. Call initLbug first.');
+  }
+  return withConnLock(async () => {
+    let queryResult: lbug.QueryResult | lbug.QueryResult[] | undefined;
+    const idPrefix = escapeCypherString(SPRING_AUTO_CONFIGURATION_SYNTHETIC_ID_PREFIX);
+    try {
+      queryResult = await c.query(
+        `MATCH (n:Class) WHERE n.id STARTS WITH '${idPrefix}' RETURN n.id AS id LIMIT 1`,
+      );
+      const result = Array.isArray(queryResult) ? queryResult[0] : queryResult;
+      const rows = await result.getAll();
+      await closeQueryResults(queryResult);
+      return rows.length > 0;
+    } catch (err) {
+      if (queryResult) await closeQueryResults(queryResult);
+      if (classifyDeleteAllError(err) === 'benign-missing-table') return false;
+      return true;
+    }
+  });
+};
+
+/**
  * Drop synthetic source-unavailable auto-configuration Class nodes before
  * incremental writeback. The fresh full graph re-emits every still-needed
  * synthetic node; deleting first also removes placeholders that became stale
