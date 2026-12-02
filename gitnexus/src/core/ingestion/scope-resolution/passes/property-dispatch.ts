@@ -447,8 +447,9 @@ export function emitPropertyDispatchCalls(
   let usesEmitted = 0;
 
   // Sweep 1 — resolve every value-ref site: emit the USES registration edge
-  // and index dispatchable registrations by property key.
+  // and index dispatchable registrations by property key and declaring file/line.
   const registrations = new Map<string, Map<string, SymbolDefinition>>();
+  const valueRefsByFile = new Map<string, Array<{ line: number; targetId: string }>>();
   for (const parsed of parsedFiles) {
     for (const site of parsed.referenceSites) {
       if (site.kind !== 'value-ref') continue;
@@ -465,6 +466,16 @@ export function emitPropertyDispatchCalls(
 
       const ok = tryEmitEdge(graph, scopes, nodeLookup, site, def, VALUE_REF_EDGE_REASON, seen);
       if (ok) usesEmitted++;
+
+      const targetId = resolveDefGraphId(def.filePath, def, nodeLookup);
+      if (targetId !== undefined) {
+        let fileEntries = valueRefsByFile.get(parsed.filePath);
+        if (fileEntries === undefined) {
+          fileEntries = [];
+          valueRefsByFile.set(parsed.filePath, fileEntries);
+        }
+        fileEntries.push({ line: site.atRange.startLine, targetId });
+      }
 
       if (site.propertyKey === undefined) continue;
       let byDef = registrations.get(site.propertyKey);
@@ -528,7 +539,7 @@ export function emitPropertyDispatchCalls(
   }
 
   // Sweep 3 — dynamic lookup-table subscript calls: tbl[expr](...) where `tbl`
-  // owns callable HAS_METHOD members (e.g. object literals `{ kind: fn }`).
+  // owns callable HAS_METHOD members or value-ref entries (`{ kind: fn }`).
   let hasMethodTargetsByOwner: Map<string, string[]> | undefined;
   for (const parsed of parsedFiles) {
     const calleeCapture: CalleeIdCaptureCtx | undefined =
@@ -550,7 +561,6 @@ export function emitPropertyDispatchCalls(
           list.push(rel.targetId);
         }
       }
-      if (hasMethodTargetsByOwner.size === 0) break;
       const claim = lookupNameClaim(site.inScope, receiver, scopes, {
         position: site.atRange,
         purpose: 'value',
@@ -560,8 +570,25 @@ export function emitPropertyDispatchCalls(
         const ownerGraphId =
           resolveDefGraphId(binding.def.filePath, binding.def, nodeLookup) ?? binding.def.nodeId;
         const members = hasMethodTargetsByOwner.get(ownerGraphId);
-        if (members === undefined) continue;
-        for (const id of members) targetIds.add(id);
+        if (members !== undefined) {
+          for (const id of members) targetIds.add(id);
+        }
+        const ownerNode = graph.getNode(ownerGraphId);
+        if (
+          ownerNode !== undefined &&
+          typeof ownerNode.properties.filePath === 'string' &&
+          typeof ownerNode.properties.startLine === 'number' &&
+          typeof ownerNode.properties.endLine === 'number'
+        ) {
+          for (const entry of valueRefsByFile.get(ownerNode.properties.filePath) ?? []) {
+            if (
+              entry.line >= ownerNode.properties.startLine + 1 &&
+              entry.line <= ownerNode.properties.endLine + 1
+            ) {
+              targetIds.add(entry.targetId);
+            }
+          }
+        }
       }
       if (targetIds.size === 0 || targetIds.size > MAX_PROPERTY_DISPATCH_FANOUT) continue;
       for (const targetId of targetIds) {
@@ -580,7 +607,6 @@ export function emitPropertyDispatchCalls(
         if (ok) callsEmitted++;
       }
     }
-    if (hasMethodTargetsByOwner !== undefined && hasMethodTargetsByOwner.size === 0) break;
   }
 
   return { usesEmitted, callsEmitted, skippedKeys, skippedKeyNames };
