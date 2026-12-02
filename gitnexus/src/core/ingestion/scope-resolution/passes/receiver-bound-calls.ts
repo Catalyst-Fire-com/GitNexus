@@ -109,6 +109,7 @@ import {
   classOfQualifiedTypeSpelling,
   resolveCompoundReceiverClass,
   resolveCompoundReceiverTyped,
+  resolveDynamicImportModuleFile,
   resolveWorkflowCreateTarget,
   type FoldedReceiverPosition,
 } from '../passes/compound-receiver.js';
@@ -2195,6 +2196,58 @@ function emitReceiverBoundCallsInPass(
         }
       }
 
+      const tryEmitDynamicImportTarget = (dynTargetFile: string | undefined): boolean => {
+        if (dynTargetFile === undefined) return false;
+        const memberDef = lookupNamespaceMember(dynTargetFile, memberName);
+        if (memberDef === undefined) return false;
+        if (
+          suppressDeletedCallTarget(
+            options.recordResolutionOutcome,
+            parsed.filePath,
+            site,
+            memberDef,
+            options.recordSourceBinding,
+          )
+        ) {
+          handledSites.add(siteKey);
+          return true;
+        }
+        const reason = memberDef.filePath !== parsed.filePath ? 'import-resolved' : 'global';
+        recordMember(memberDef);
+        const ok = tryEmitEdge(
+          graph,
+          scopes,
+          nodeLookup,
+          site,
+          memberDef,
+          reason,
+          seen,
+          0.85,
+          collapse,
+          calleeCapture,
+        );
+        if (ok) emitted++;
+        handledSites.add(siteKey);
+        return true;
+      };
+
+      if (
+        site.kind === 'call' &&
+        (receiverName.includes('import(') ||
+          receiverName.startsWith('await ') ||
+          receiverName.startsWith('(await '))
+      ) {
+        const dynTargetFile = resolveDynamicImportModuleFile(
+          receiverName,
+          site.inScope,
+          parsed.filePath,
+          scopes,
+          index,
+          fileCompoundOpts,
+        );
+        if (tryEmitDynamicImportTarget(dynTargetFile)) continue;
+      }
+
       // ── Case 0: compound receiver ────────────────────────────────
       // #2744: remember a compound receiver we could not type. Reported at
       // the end of the site loop, not here — a later case may still resolve
@@ -2586,6 +2639,22 @@ function emitReceiverBoundCallsInPass(
           site.atRange,
         );
         if (cursor !== undefined && 'files' in cursor) targetFiles = cursor.files;
+      }
+      if (
+        targetFiles === undefined &&
+        site.kind === 'call' &&
+        !receiverName.includes('.') &&
+        !receiverName.includes('(')
+      ) {
+        const dynTargetFile = resolveDynamicImportModuleFile(
+          receiverName,
+          site.inScope,
+          parsed.filePath,
+          scopes,
+          index,
+          fileCompoundOpts,
+        );
+        if (tryEmitDynamicImportTarget(dynTargetFile)) continue;
       }
       if (targetFiles !== undefined && provider.resolveQualifiedReceiverMember === undefined) {
         targetFiles = targetFiles.filter((file) =>

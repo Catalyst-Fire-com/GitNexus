@@ -1644,6 +1644,36 @@ function synthesizeDestructuringBindings(root: SyntaxNode, out: CaptureMatch[]):
     const nameNode = node.childForFieldName('name');
     const valueNode = node.childForFieldName('value');
     if (nameNode === null || valueNode === null) continue;
+    if (nameNode.type === 'identifier') {
+      let val: SyntaxNode | null = valueNode;
+      while (
+        val !== null &&
+        (val.type === 'parenthesized_expression' || val.type === 'await_expression')
+      ) {
+        val = val.namedChild(0);
+      }
+      if (
+        val !== null &&
+        val.type === 'call_expression' &&
+        val.childForFieldName('function')?.type === 'import'
+      ) {
+        const firstArg = val.childForFieldName('arguments')?.namedChild(0);
+        if (firstArg !== null && firstArg !== undefined && firstArg.type === 'string') {
+          const spec = firstArg.text.slice(1, -1);
+          const typeText = `typeof import("${spec}")`;
+          out.push({
+            '@type-binding.name': syntheticCapture('@type-binding.name', nameNode, nameNode.text),
+            '@type-binding.type': syntheticCapture('@type-binding.type', nameNode, typeText),
+            '@type-binding.annotation': syntheticCapture(
+              '@type-binding.annotation',
+              nameNode,
+              typeText,
+            ),
+          });
+        }
+      }
+      continue;
+    }
     if (nameNode.type !== 'object_pattern') continue;
     if (valueNode.type !== 'identifier') continue;
     const rhsName = valueNode.text;

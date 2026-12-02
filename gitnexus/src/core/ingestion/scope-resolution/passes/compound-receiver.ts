@@ -725,6 +725,26 @@ const DO_NAMESPACE_RE = /^(?:[A-Za-z_$][\w$.]*\.)?DurableObjectNamespace<(.+)>$/
 const WORKFLOW_BINDING_RE = /^(?:[A-Za-z_$][\w$.]*\.)?Workflow<(.+)>$/;
 const INLINE_IMPORT_TYPE_RE = /^import\(\s*(['"])([^'"]+)\1\s*\)\.([A-Za-z_$][\w$]*)$/;
 const INLINE_IMPORT_MODULE_RE = /import\(\s*(['"])([^'"]+)\1\s*\)/;
+const DIRECT_DYNAMIC_IMPORT_RE = /^import\(\s*(['"])([^'"]+)\1\s*\)$/;
+const MODULE_EXT_CANDIDATES = [
+  '',
+  '.ts',
+  '.tsx',
+  '.mts',
+  '.cts',
+  '.js',
+  '.jsx',
+  '.mjs',
+  '.cjs',
+  '/index.ts',
+  '/index.tsx',
+  '/index.mts',
+  '/index.cts',
+  '/index.js',
+  '/index.jsx',
+  '/index.mjs',
+  '/index.cjs',
+];
 
 function filePathMatchesModuleSpec(filePath: string, moduleSpec: string): boolean {
   const normalizedSpec = moduleSpec.replace(/^(?:\.\.?\/)+/, '').replace(/\.[cm]?[jt]sx?$/, '');
@@ -735,6 +755,109 @@ function filePathMatchesModuleSpec(filePath: string, moduleSpec: string): boolea
     noExt === normalizedSpec ||
     noExt.endsWith(`/${normalizedSpec}/index`)
   );
+}
+
+/** Resolve a relative `moduleSpec` (e.g. `./mcp-barrel` or `../fs`) against `fromFilePath`. */
+function resolveModuleSpecToFile(
+  fromFilePath: string,
+  moduleSpec: string,
+  index: WorkspaceResolutionIndex,
+): string | undefined {
+  if (moduleSpec.startsWith('./') || moduleSpec.startsWith('../')) {
+    const baseParts = fromFilePath.split('/').slice(0, -1);
+    for (const seg of moduleSpec.split('/')) {
+      if (seg === '' || seg === '.') continue;
+      if (seg === '..') {
+        if (baseParts.length > 0) baseParts.pop();
+      } else {
+        baseParts.push(seg);
+      }
+    }
+    const joined = baseParts.join('/');
+    const stripped = joined.replace(/\.[cm]?[jt]sx?$/, '');
+    for (const base of joined === stripped ? [stripped] : [joined, stripped]) {
+      for (const ext of MODULE_EXT_CANDIDATES) {
+        const candidate = `${base}${ext}`;
+        if (index.moduleScopeByFile.has(candidate)) return candidate;
+      }
+    }
+  }
+  const matches: string[] = [];
+  for (const filePath of index.moduleScopeByFile.keys()) {
+    if (filePathMatchesModuleSpec(filePath, moduleSpec)) matches.push(filePath);
+  }
+  return matches.length === 1 ? matches[0] : undefined;
+}
+
+function extractInlineImportModuleSpec(spelling: string | undefined): string | undefined {
+  if (spelling === undefined) return undefined;
+  return INLINE_IMPORT_MODULE_RE.exec(spelling)?.[2];
+}
+
+/**
+ * Resolve dynamic-import namespace receivers to their target module file:
+ *   - `(await import("./mod")).fn(...)`
+ *   - `(await mcp()).fn(...)` where `mcp()` returns `Promise<typeof import("./mod")>`
+ *   - `const g = await import("./mod"); g.fn(...)` / `g.fn.call(...)`
+ */
+export function resolveDynamicImportModuleFile(
+  receiverName: string,
+  inScope: ScopeId,
+  callerFilePath: string,
+  scopes: ScopeResolutionIndexes,
+  index: WorkspaceResolutionIndex,
+  options: ResolveCompoundReceiverOptions,
+): string | undefined {
+  let expr = stripBalancedOuterParens(receiverName.trim());
+  while (expr.startsWith('await ')) {
+    expr = stripBalancedOuterParens(expr.slice('await '.length).trim());
+  }
+  // Shape A: direct `import("./mod")`
+  const directMatch = DIRECT_DYNAMIC_IMPORT_RE.exec(expr);
+  if (directMatch?.[2] !== undefined) {
+    return resolveModuleSpecToFile(callerFilePath, directMatch[2], index);
+  }
+  // Shape B: lazy loader call `mcp()` returning `Promise<typeof import("./mod")>`
+  if (expr.endsWith(')')) {
+    const openIdx = matchingOpenParen(expr);
+    if (openIdx > 0) {
+      const calleeText = stripBalancedOuterParens(expr.slice(0, openIdx).trim());
+      if (/^[A-Za-z_$][\w$]*$/.test(calleeText)) {
+        const claim = lookupNameClaim(inScope, calleeText, scopes, {
+          position: options.lookupPosition,
+          purpose: 'value',
+        });
+        for (const binding of claim.bindings) {
+          const def = binding.def;
+          const retType = index.declaredReturnTypeByCallableId.get(def.nodeId);
+          const fromRet = extractInlineImportModuleSpec(
+            retType?.declaredSpelling ?? retType?.rawName,
+          );
+          if (fromRet !== undefined) {
+            return resolveModuleSpecToFile(def.filePath, fromRet, index);
+          }
+          const modScope = index.moduleScopeByFile.get(def.filePath);
+          const modTb = modScope?.typeBindings.get(calleeText);
+          const fromTb = extractInlineImportModuleSpec(modTb?.declaredSpelling ?? modTb?.rawName);
+          if (fromTb !== undefined) {
+            return resolveModuleSpecToFile(def.filePath, fromTb, index);
+          }
+        }
+      }
+    }
+    return undefined;
+  }
+  // Shape C: bare local bound to `await import("./mod")`
+  if (/^[A-Za-z_$][\w$]*$/.test(expr)) {
+    const tb = findReceiverTypeBinding(inScope, expr, scopes, {
+      position: options.lookupPosition,
+    });
+    const spec = extractInlineImportModuleSpec(tb?.declaredSpelling ?? tb?.rawName);
+    if (spec !== undefined) {
+      return resolveModuleSpecToFile(callerFilePath, spec, index);
+    }
+  }
+  return undefined;
 }
 
 /**

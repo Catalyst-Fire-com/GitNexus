@@ -145,9 +145,26 @@ export function createMcp(env: Env, id: string) {
   return stub.noteSubscriber(42);
 }
 `,
+      'src/mcp-download.ts': `export async function handleDownload(token: string) {
+  return token;
+}
+`,
+      'src/mcp-barrel.ts': `export { handleDownload } from "./mcp-download";
+`,
+      'src/mcp-lazy.ts': `let loaded: Promise<typeof import("./mcp-barrel")> | undefined;
+export const mcp = (): Promise<typeof import("./mcp-barrel")> => (loaded ??= import("./mcp-barrel"));
+`,
+      'src/gen-dyn.ts': `export function clearUserTree() {
+  return 1;
+}
+export async function publishUserTree(this: unknown, x: number) {
+  return x;
+}
+`,
       'src/worker.ts': `import type { Env } from "./env";
 import { vaultOf, ownerVault } from "./family-view";
 import { ledgerOf } from "./ledger-binding";
+import { mcp } from "./mcp-lazy";
 
 const userVault = (env: Env, id: string) => env.VAULT.get(id);
 
@@ -174,6 +191,14 @@ export function handleWorker(env: Env, id: string) {
 
 export function workflowHost(env: Pick<Env, "VAULT"> & { OTHER?: string }, id: string) {
   return env.VAULT.get(id).explore();
+}
+
+export async function routeDynamic() {
+  await (await mcp()).handleDownload("tok");
+  await (await import("./gen-dyn")).clearUserTree();
+  const g = await import("./gen-dyn");
+  g.clearUserTree();
+  await g.publishUserTree.call(null, 1);
 }
 `,
       'app/api/room/seen/route.ts': `export async function POST() { return new Response("ok"); }\n`,
@@ -253,6 +278,12 @@ export function sendTelemetry(room: string, body: string) {
   it('resolves Cloudflare Workflow .create() -> WorkflowEntrypoint.run()', () => {
     expect(hasCall('handleWorker', 'run', 'fs-sync.ts')).toBe(true);
     expect(hasCall('step', 'run', 'fs-sync.ts')).toBe(true);
+  });
+
+  it('resolves dynamic import() namespaces, lazy Promise<typeof import()> loaders, and .call() on dynamic imports', () => {
+    expect(hasCall('routeDynamic', 'handleDownload', 'mcp-download.ts')).toBe(true);
+    expect(hasCall('routeDynamic', 'clearUserTree', 'gen-dyn.ts')).toBe(true);
+    expect(hasCall('routeDynamic', 'publishUserTree', 'gen-dyn.ts')).toBe(true);
   });
 
   it('extracts navigator.sendBeacon (including optional chaining) and WebSocket route fetches', () => {
