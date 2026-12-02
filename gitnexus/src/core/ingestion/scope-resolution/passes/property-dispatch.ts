@@ -258,6 +258,17 @@ const EXTERNAL_RUNTIME_TYPE_NAMES: ReadonlySet<string> = new Set([
   'DataView',
   'Error',
   'Console',
+  'AsyncLocalStorage',
+  'EventEmitter',
+  'EventTarget',
+  'MessageChannel',
+  'MessagePort',
+  'BroadcastChannel',
+  'Performance',
+  'Worker',
+  'Intl',
+  'ImagesBinding',
+  'Vectorize',
 ]);
 
 const NULLISH_BRANCHES = new Set(['null', 'undefined', 'void', 'never']);
@@ -268,6 +279,15 @@ function stripOuterParens(s: string): string {
     out = out.slice(1, -1).trim();
   }
   return out;
+}
+
+function isShadowedByNonDtsDeclaration(head: string, scopes: ScopeResolutionIndexes): boolean {
+  if (!scopes.qualifiedNames.has(head)) return false;
+  for (const id of scopes.qualifiedNames.get(head)) {
+    const def = scopes.defs.get(id);
+    if (def !== undefined && !def.filePath.endsWith('.d.ts')) return true;
+  }
+  return false;
 }
 
 function isExternalRuntimeType(rawType: string, scopes: ScopeResolutionIndexes): boolean {
@@ -284,7 +304,7 @@ function isExternalRuntimeType(rawType: string, scopes: ScopeResolutionIndexes):
     .filter((p) => p.length > 0 && !NULLISH_BRANCHES.has(p));
   if (parts.length === 0) return false;
   return parts.every(
-    (head) => EXTERNAL_RUNTIME_TYPE_NAMES.has(head) && !scopes.qualifiedNames.has(head),
+    (head) => EXTERNAL_RUNTIME_TYPE_NAMES.has(head) && !isShadowedByNonDtsDeclaration(head, scopes),
   );
 }
 
@@ -299,6 +319,24 @@ function splitReceiverChain(receiver: string): string[] {
         .trim(),
     )
     .filter((s) => /^[A-Za-z_$][\w$]*$/u.test(s));
+}
+
+function resolveTypeOwnerDefs(
+  curScope: ScopeId,
+  ownerName: string,
+  scopes: ScopeResolutionIndexes,
+): SymbolDefinition[] {
+  const cls = resolveClassBindingForName(curScope, ownerName, scopes);
+  if (cls !== undefined) return [cls];
+  const claim = lookupNameClaim(curScope, ownerName, scopes, { purpose: 'type' });
+  if (claim.bindings.length > 0) return claim.bindings.map((b) => b.def);
+  const cleanName = ownerName.replace(/<.*$/u, '').trim();
+  const out: SymbolDefinition[] = [];
+  for (const id of scopes.qualifiedNames.get(cleanName)) {
+    const def = scopes.defs.get(id);
+    if (def !== undefined) out.push(def);
+  }
+  return out;
 }
 
 function receiverReachesExternalRuntimeType(
@@ -331,22 +369,23 @@ function receiverReachesExternalRuntimeType(
       const pickMatch =
         /^(?:[A-Za-z_$][\w$.]*\.)?(?:Pick|Omit|Partial|Required|Readonly)<([^,>]+)/u.exec(branch);
       const ownerName = pickMatch ? pickMatch[1].trim() : branch;
-      const ownerDef = resolveClassBindingForName(curScope, ownerName, scopes);
-      if (ownerDef === undefined) continue;
-      for (const fd of model.fields.lookupAllByOwner(ownerDef.nodeId, segs[i])) {
-        const fdGraphId = resolveDefGraphId(fd.filePath, fd, nodeLookup);
-        const props = fdGraphId !== undefined ? graph.getNode(fdGraphId)?.properties : undefined;
-        const dt =
-          typeof props?.declaredType === 'string'
-            ? props.declaredType
-            : typeof props?.type === 'string'
-              ? props.type
-              : undefined;
-        if (dt && dt.trim().length > 0) {
-          nextType = dt.trim();
-          nextScope = scopes.moduleScopes.get(fd.filePath) ?? curScope;
-          break;
+      for (const ownerDef of resolveTypeOwnerDefs(curScope, ownerName, scopes)) {
+        for (const fd of model.fields.lookupAllByOwner(ownerDef.nodeId, segs[i])) {
+          const fdGraphId = resolveDefGraphId(fd.filePath, fd, nodeLookup);
+          const props = fdGraphId !== undefined ? graph.getNode(fdGraphId)?.properties : undefined;
+          const dt =
+            typeof props?.declaredType === 'string'
+              ? props.declaredType
+              : typeof props?.type === 'string'
+                ? props.type
+                : undefined;
+          if (dt && dt.trim().length > 0) {
+            nextType = dt.trim();
+            nextScope = scopes.moduleScopes.get(fd.filePath) ?? curScope;
+            break;
+          }
         }
+        if (nextType !== undefined) break;
       }
       if (nextType !== undefined) break;
     }

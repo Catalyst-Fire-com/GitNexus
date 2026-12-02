@@ -98,6 +98,7 @@ export function localJson(): void {}
 export function localPrepare(): void {}
 export function localPut(): void {}
 export function localRead(): void {}
+export function localRun(): void {}
 
 export const FIND_SHAPERS = {
   tree: shapeFindTreeCard,
@@ -107,7 +108,17 @@ export const FIND_SHAPERS = {
   prepare: localPrepare,
   put: localPut,
   read: localRead,
+  run: localRun,
 };
+`,
+      'src/globals.d.ts': `
+declare type R2Bucket = {
+  put(key: string, value: string): Promise<void>;
+};
+
+declare class AsyncLocalStorage<T> {
+  run<R>(store: T, fn: () => R): R;
+}
 `,
       'src/vault.ts': `
 export class Vault {
@@ -125,11 +136,17 @@ export interface Env {
 export interface Host {
   ctx: DurableObjectState;
 }
+
+export type LedgerCtx = {
+  readonly ctx: DurableObjectState;
+};
+
+export const memberScope = new AsyncLocalStorage<string>();
 `,
       'src/caller.ts': `
 import { z } from 'zod';
 import { Vault } from './vault.js';
-import type { Env, Host } from './env.js';
+import { memberScope, type Env, type Host, type LedgerCtx } from './env.js';
 
 export function useVault(vault: Vault): string {
   return vault.tree();
@@ -149,6 +166,7 @@ export function useBuiltinsAndExternal(arr: string[], res: Response): unknown {
 export function useCloudflareRuntime(
   env: Env,
   host: Host,
+  ledger: LedgerCtx,
   db: D1Database,
   reader: ReadableStreamDefaultReader<Uint8Array>,
 ): void {
@@ -157,6 +175,8 @@ export function useCloudflareRuntime(
   db.prepare('SELECT 2');
   reader.read();
   host.ctx.storage.kv.put('k', 'v');
+  ledger.ctx.storage.kv.put('k', 'v');
+  memberScope.run('s', () => {});
 }
 
 export function useUntypedPrepare(untypedObj: any): void {
