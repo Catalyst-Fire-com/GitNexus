@@ -472,6 +472,47 @@ const collectDestructuredFields = (
   return items;
 };
 
+const unwrapExpr = (node: SyntaxNode | null): SyntaxNode | null => {
+  let cur = node;
+  while (cur && (cur.type === 'non_null_expression' || cur.type === 'parenthesized_expression')) {
+    cur = cur.firstNamedChild;
+  }
+  return cur;
+};
+
+const extractMemberChain = (
+  node: SyntaxNode,
+  maxDepth = 4,
+): { root: string; fields: string[] } | undefined => {
+  const fields: string[] = [];
+  let cur: SyntaxNode | null = unwrapExpr(node);
+  while (cur?.type === 'member_expression' && fields.length < maxDepth) {
+    const prop = cur.childForFieldName('property');
+    if (!prop || prop.type !== 'property_identifier') return undefined;
+    fields.unshift(prop.text);
+    cur = unwrapExpr(cur.childForFieldName('object'));
+  }
+  if (fields.length === 0 || !cur || (cur.type !== 'identifier' && cur.type !== 'this')) {
+    return undefined;
+  }
+  return { root: cur.text, fields };
+};
+
+const buildFieldChainPrefix = (
+  root: string,
+  fields: string[],
+  anchor: number,
+): { items: PendingAssignment[]; receiver: string } => {
+  const items: PendingAssignment[] = [];
+  let receiver = root;
+  for (let i = 0; i < fields.length; i++) {
+    const lhs = `__chain_${i}_${anchor}`;
+    items.push({ kind: 'fieldAccess', lhs, receiver, field: fields[i] });
+    receiver = lhs;
+  }
+  return { items, receiver };
+};
+
 /** TS/JS: const alias = u → variable_declarator with name/value fields.
  *  Also handles destructuring: `const { a, b } = obj` and `const { a } = fn()` → N fieldAccess items. */
 const extractPendingAssignment: PendingAssignmentExtractor = (node, scopeEnv) => {
@@ -532,20 +573,27 @@ const extractPendingAssignment: PendingAssignmentExtractor = (node, scopeEnv) =>
     const lhs = nameNode.text;
     if (scopeEnv.has(lhs)) continue;
     if (valueNode.type === 'identifier') return { kind: 'copy', lhs, rhs: valueNode.text };
-    // member_expression RHS → fieldAccess (a.field, this.field)
-    if (valueNode.type === 'member_expression') {
-      const obj = valueNode.childForFieldName('object');
-      const prop = valueNode.childForFieldName('property');
-      if (
-        obj &&
-        prop?.type === 'property_identifier' &&
-        (obj.type === 'identifier' || obj.type === 'this')
-      ) {
-        return { kind: 'fieldAccess', lhs, receiver: obj.text, field: prop.text };
+    // member_expression RHS → fieldAccess (a.field, this.field, this.env.CHAT_TOOLS)
+    const cleanValue = unwrapExpr(valueNode);
+    if (cleanValue?.type === 'member_expression') {
+      const chain = extractMemberChain(cleanValue);
+      if (chain) {
+        if (chain.fields.length === 1) {
+          return { kind: 'fieldAccess', lhs, receiver: chain.root, field: chain.fields[0] };
+        }
+        const prefix = buildFieldChainPrefix(
+          chain.root,
+          chain.fields.slice(0, -1),
+          cleanValue.startIndex,
+        );
+        return [
+          ...prefix.items,
+          { kind: 'fieldAccess', lhs, receiver: prefix.receiver, field: chain.fields.at(-1)! },
+        ];
       }
       continue;
     }
-    // Unwrap await: `const user = await fetchUser()` or `await a.getC()`
+    // Unwrap await: `const user = await fetchUser()`, `await a.getC()`, or `await this.env.CHAT_TOOLS.listTools()`
     const callNode = unwrapAwait(valueNode);
     if (!callNode || callNode.type !== 'call_expression') continue;
     const funcNode = callNode.childForFieldName('function');
@@ -554,16 +602,24 @@ const extractPendingAssignment: PendingAssignmentExtractor = (node, scopeEnv) =>
     if (funcNode.type === 'identifier') {
       return { kind: 'callResult', lhs, callee: funcNode.text };
     }
-    // Method call with receiver → methodCallResult: a.getC()
+    // Method call with receiver → methodCallResult: a.getC() or this.env.CHAT_TOOLS.listTools()
     if (funcNode.type === 'member_expression') {
-      const obj = funcNode.childForFieldName('object');
+      const obj = unwrapExpr(funcNode.childForFieldName('object'));
       const prop = funcNode.childForFieldName('property');
-      if (
-        obj &&
-        prop?.type === 'property_identifier' &&
-        (obj.type === 'identifier' || obj.type === 'this')
-      ) {
-        return { kind: 'methodCallResult', lhs, receiver: obj.text, method: prop.text };
+      if (obj && prop?.type === 'property_identifier') {
+        if (obj.type === 'identifier' || obj.type === 'this') {
+          return { kind: 'methodCallResult', lhs, receiver: obj.text, method: prop.text };
+        }
+        if (obj.type === 'member_expression') {
+          const chain = extractMemberChain(obj);
+          if (chain) {
+            const prefix = buildFieldChainPrefix(chain.root, chain.fields, funcNode.startIndex);
+            return [
+              ...prefix.items,
+              { kind: 'methodCallResult', lhs, receiver: prefix.receiver, method: prop.text },
+            ];
+          }
+        }
       }
     }
   }

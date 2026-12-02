@@ -2215,6 +2215,40 @@ function process(user: User) {
         expect(flatGet(typeEnv, 'addr')).toBe('Address');
       });
 
+      it('resolves 2-hop member chains (this.env.CHAT_TOOLS and chained method calls)', () => {
+        const tree = parse(
+          `
+class ChatAgent {
+  env!: Env;
+  run() {
+    const toolsRpc = this.env.CHAT_TOOLS;
+    const res = this.env.CHAT_TOOLS.listTools();
+  }
+}
+`,
+          TypeScript.typescript,
+        );
+        const model = createSemanticModel();
+        model.symbols.add('chat.ts', 'ChatAgent', 'class:ChatAgent', 'Class');
+        model.symbols.add('chat.ts', 'env', 'prop:ChatAgent:env', 'Property', {
+          ownerId: 'class:ChatAgent',
+          declaredType: 'Env',
+        });
+        model.symbols.add('env.ts', 'Env', 'interface:Env', 'Interface');
+        model.symbols.add('env.ts', 'CHAT_TOOLS', 'prop:Env:CHAT_TOOLS', 'Property', {
+          ownerId: 'interface:Env',
+          declaredType: 'Fetcher & ChatToolsRpc',
+        });
+        model.symbols.add('env.ts', 'ChatToolsRpc', 'interface:ChatToolsRpc', 'Interface');
+        model.symbols.add('env.ts', 'listTools', 'method:ChatToolsRpc:listTools', 'Method', {
+          ownerId: 'interface:ChatToolsRpc',
+          returnType: 'Promise<ToolListResult>',
+        });
+        const typeEnv = buildTypeEnv(tree, SupportedLanguages.TypeScript, { model });
+        expect(flatGet(typeEnv, 'toolsRpc')).toBe('ChatToolsRpc');
+        expect(flatGet(typeEnv, 'res')).toBe('ToolListResult');
+      });
+
       it('field type resolution stays unresolved when lookupClassByName finds no class', () => {
         const tree = parse(
           `

@@ -639,9 +639,13 @@ const resolveFieldType = (
   parentMap?: ReadonlyMap<string, readonly string[]>,
 ): string | undefined => {
   if (!model) return undefined;
-  const receiverType = scopeEnv.get(receiver);
-  if (!receiverType) return undefined;
   const lookup = getClassDefs ?? ((name: string) => lookupClassDefsByName(model, name));
+  let receiverType = scopeEnv.get(receiver);
+  // Mirror resolveMethodReturnType: when substituteThisReceiver replaced this/self with the enclosing class name, look it up directly.
+  if (!receiverType && lookup(receiver).length > 0) {
+    receiverType = receiver;
+  }
+  if (!receiverType) return undefined;
   const classDefs = lookup(receiverType);
   if (classDefs.length !== 1) return undefined;
   // Direct lookup first
