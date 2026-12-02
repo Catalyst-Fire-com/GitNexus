@@ -81,3 +81,77 @@ export function dispatchTernaryVar(flag: boolean, k: 'a' | 'b', x: string): stri
     expect(fallbackEdge).toBeDefined();
   });
 });
+
+describe('property-dispatch skips receiver-resolved calls, builtins, and external package chains', () => {
+  let repoDir: string;
+  let result: PipelineResult;
+  let calls: RelEdge[];
+
+  beforeAll(async () => {
+    repoDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gn-prop-dispatch-filter-'));
+    writeFixtureRepo(repoDir, {
+      'src/table.ts': `
+export function shapeFindTreeCard(): void {}
+export function localOptional(): void {}
+export function localAt(): void {}
+export function localJson(): void {}
+
+export const FIND_SHAPERS = {
+  tree: shapeFindTreeCard,
+  optional: localOptional,
+  at: localAt,
+  json: localJson,
+};
+`,
+      'src/vault.ts': `
+export class Vault {
+  tree(): string {
+    return 'ok';
+  }
+}
+`,
+      'src/caller.ts': `
+import { z } from 'zod';
+import { Vault } from './vault.js';
+
+export function useVault(vault: Vault): string {
+  return vault.tree();
+}
+
+export function useTypedCast(stub: unknown): string {
+  return (stub as Pick<Vault, 'tree'>).tree();
+}
+
+export function useBuiltinsAndExternal(arr: string[], res: Response): unknown {
+  const s = z.string().optional();
+  const a = arr.at(0);
+  const j = res.json();
+  return { s, a, j };
+}
+`,
+    });
+    result = await runPipelineFromRepo(repoDir, () => {}, {});
+    calls = getRelationships(result, 'CALLS');
+  }, 120000);
+
+  afterAll(() => {
+    if (repoDir !== undefined) fs.rmSync(repoDir, { recursive: true, force: true });
+  });
+
+  it('does not emit false property-dispatch edges on resolved Vault.tree or Pick<Vault> cast calls', () => {
+    const vaultEdges = calls.filter((c) => c.source === 'useVault');
+    expect(vaultEdges.some((e) => e.target === 'tree' && e.rel.confidence === 0.85)).toBe(true);
+    expect(vaultEdges.some((e) => e.rel.reason === 'property-dispatch')).toBe(false);
+
+    const castEdges = calls.filter((c) => c.source === 'useTypedCast');
+    expect(castEdges.some((e) => e.target === 'tree')).toBe(true);
+    expect(castEdges.some((e) => e.rel.reason === 'property-dispatch')).toBe(false);
+  });
+
+  it('does not emit false property-dispatch edges on external package or builtin method calls', () => {
+    const propEdges = calls.filter(
+      (c) => c.source === 'useBuiltinsAndExternal' && c.rel.reason === 'property-dispatch',
+    );
+    expect(propEdges).toEqual([]);
+  });
+});

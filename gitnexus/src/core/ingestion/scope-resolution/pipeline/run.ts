@@ -111,6 +111,7 @@ import {
   calleeIdPosKey,
   createCalleeIdAccumulator,
   type CalleeIdAccumulator,
+  type CalleeIdSink,
 } from '../graph-bridge/callee-id-sink.js';
 import { emitImportEdges } from '../graph-bridge/imports-to-edges.js';
 import {
@@ -1792,6 +1793,21 @@ export function runScopeResolution(
               },
         )
       : undefined;
+  const resolvedMemberCallSites = new Set<string>();
+  const receiverCalleeSink: CalleeIdSink = {
+    add(filePath, line, col, calleeId) {
+      const targetNode = graph.getNode(calleeId);
+      if (
+        targetNode !== undefined &&
+        (targetNode.label === 'Method' ||
+          targetNode.label === 'Function' ||
+          targetNode.label === 'Constructor')
+      ) {
+        resolvedMemberCallSites.add(`${filePath}:${line}:${col}`);
+      }
+      calleeIdAccumulator?.add(filePath, line, col, calleeId);
+    },
+  };
   const receiverBound = callableFlowOnly
     ? {
         emitted: 0,
@@ -1818,7 +1834,7 @@ export function runScopeResolution(
           callResultProducers,
           allFilePaths,
           functionLocalValueDefIds,
-          calleeIdSink: calleeIdAccumulator,
+          calleeIdSink: receiverCalleeSink,
           // The pass's sources of positive EXTERNAL evidence for a dropped
           // receiver (`console.log`, `document.body`, `import os`). The first is
           // the same hook, same spelling as the `emitFreeCallFallback` wiring
@@ -1939,7 +1955,7 @@ export function runScopeResolution(
       readonlyModel,
       {
         siteFiles: replayFiles,
-        calleeIdSink: calleeIdAccumulator,
+        calleeIdSink: receiverCalleeSink,
         recordSourceBinding,
         stableTypeBindings: true,
         resolutionConfig,
@@ -2165,6 +2181,7 @@ export function runScopeResolution(
             moduleFileExists: (filePath) => indexes.moduleScopes.get(filePath) !== undefined,
             isBuiltInName: provider.languageProvider.isBuiltInName,
             externalReceiverNames: provider.languageProvider.externalReceiverNames,
+            skipSites: resolvedMemberCallSites,
           },
           recordSourceBinding,
         );

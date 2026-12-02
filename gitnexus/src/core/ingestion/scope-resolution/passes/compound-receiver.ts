@@ -1817,7 +1817,8 @@ export function resolveCompoundReceiverTyped(
 }
 
 const AS_CAST_WRAPPED_GENERIC_RE =
-  /^(?:[A-Za-z_$][\w$.]*\.)?(?:DurableObjectStub|Awaited|NonNullable|Readonly)<(.+)>$/;
+  /^(?:[A-Za-z_$][\w$.]*\.)?(?:DurableObjectStub|Awaited|NonNullable|Readonly|Partial|Required)<(.+)>$/;
+const AS_CAST_TWO_ARG_GENERIC_RE = /^(?:[A-Za-z_$][\w$.]*\.)?(?:Pick|Omit)<(.+)>$/;
 const IGNORED_CAST_TARGET_RE = /^(?:any|unknown|never|const)$/;
 
 /** Scan `text` tracking quotes and delimiter depth, invoking `onTopLevel` at depth 0. */
@@ -1911,6 +1912,18 @@ function resolveTsAsCastTargetClass(
     if (wrapped !== null && wrapped[1] !== undefined) {
       inner = stripBalancedOuterParens(wrapped[1]);
       continue;
+    }
+    const twoArg = AS_CAST_TWO_ARG_GENERIC_RE.exec(inner);
+    if (twoArg !== null && twoArg[1] !== undefined) {
+      const argsStr = twoArg[1];
+      let commaIdx = -1;
+      walkTopLevelChars(argsStr, (idx, depth) => {
+        if (commaIdx === -1 && depth === 0 && argsStr[idx] === ',') commaIdx = idx;
+      });
+      if (commaIdx > 0) {
+        inner = stripBalancedOuterParens(argsStr.slice(0, commaIdx));
+        continue;
+      }
     }
     break;
   }

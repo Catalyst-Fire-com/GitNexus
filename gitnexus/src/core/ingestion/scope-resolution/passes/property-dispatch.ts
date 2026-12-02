@@ -159,6 +159,26 @@ const BUILTIN_PROTOTYPE_METHOD_NAMES: ReadonlySet<string> = new Set([
   'substring',
   'toLowerCase',
   'toUpperCase',
+  'at',
+  'json',
+  'text',
+  'blob',
+  'arrayBuffer',
+  'bytes',
+  'optional',
+  'nullable',
+  'nullish',
+  'describe',
+  'passthrough',
+  'refine',
+  'superRefine',
+  'safeParse',
+  'nonempty',
+  'getReader',
+  'getWriter',
+  'releaseLock',
+  'pipeTo',
+  'pipeThrough',
 ]);
 
 /**
@@ -483,6 +503,7 @@ function findNamespaceValueRefTarget(
 export interface PropertyDispatchOptions extends NamespaceTargetOptions {
   readonly isBuiltInName?: (name: string) => boolean;
   readonly externalReceiverNames?: ReadonlySet<string>;
+  readonly skipSites?: ReadonlySet<string>;
 }
 
 export function emitPropertyDispatchCalls(
@@ -572,15 +593,28 @@ export function emitPropertyDispatchCalls(
         calleeIdSink !== undefined ? { sink: calleeIdSink, filePath: parsed.filePath } : undefined;
       for (const site of parsed.referenceSites) {
         if (site.kind !== 'call' || site.callForm !== 'member') continue;
-        if (BUILTIN_PROTOTYPE_METHOD_NAMES.has(site.name)) continue;
-        const receiver = site.explicitReceiver?.name;
         if (
-          receiver !== undefined &&
-          (namespaceOptions?.isBuiltInName?.(receiver) === true ||
-            namespaceOptions?.externalReceiverNames?.has(receiver) === true) &&
-          lookupNameClaim(site.inScope, receiver, scopes).status === 'absent'
+          namespaceOptions?.skipSites?.has(
+            `${parsed.filePath}:${site.atRange.startLine}:${site.atRange.startCol}`,
+          )
         ) {
           continue;
+        }
+        if (BUILTIN_PROTOTYPE_METHOD_NAMES.has(site.name)) continue;
+        const receiver = site.explicitReceiver?.name;
+        const rootReceiver = receiver?.replace(/^\(+/u, '').split(/[?.([\s]/u)[0];
+        if (rootReceiver !== undefined && rootReceiver.length > 0) {
+          const claim = lookupNameClaim(site.inScope, rootReceiver, scopes);
+          if (
+            (namespaceOptions?.isBuiltInName?.(rootReceiver) === true ||
+              namespaceOptions?.externalReceiverNames?.has(rootReceiver) === true) &&
+            claim.status === 'absent'
+          ) {
+            continue;
+          }
+          if (claim.bindings.length === 0 && claim.imports.some((imp) => imp.targetFile === null)) {
+            continue;
+          }
         }
         const defs = registrations.get(site.name);
         if (defs === undefined) continue;
