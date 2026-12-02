@@ -109,6 +109,7 @@ import {
   classOfQualifiedTypeSpelling,
   resolveCompoundReceiverClass,
   resolveCompoundReceiverTyped,
+  resolveWorkflowCreateTarget,
   type FoldedReceiverPosition,
 } from '../passes/compound-receiver.js';
 import {
@@ -2214,6 +2215,7 @@ function emitReceiverBoundCallsInPass(
       if (
         receiverName.includes('.') ||
         receiverName.includes('(') ||
+        receiverName.includes(' as ') ||
         site.receiverChain !== undefined
       ) {
         const producer =
@@ -2329,6 +2331,41 @@ function emitReceiverBoundCallsInPass(
           emitFoldedMember(currentClass, resolved.declaredSpelling)
         ) {
           continue;
+        }
+        if (
+          currentClass === undefined &&
+          site.kind === 'call' &&
+          (memberName === 'create' || memberName === 'createBatch')
+        ) {
+          const wfClass = resolveWorkflowCreateTarget(
+            receiverName,
+            site.inScope,
+            scopes,
+            index,
+            fileCompoundOpts,
+          );
+          const runDef =
+            wfClass === undefined ? undefined : findOwnedMember(wfClass.nodeId, 'run', model);
+          if (runDef !== undefined) {
+            compoundReceiverUnresolved = false;
+            const reason = runDef.filePath !== parsed.filePath ? 'import-resolved' : 'global';
+            recordMember(runDef);
+            const ok = tryEmitEdge(
+              graph,
+              scopes,
+              nodeLookup,
+              site,
+              runDef,
+              reason,
+              seen,
+              0.85,
+              collapse,
+              calleeCapture,
+            );
+            if (ok) emitted++;
+            handledSites.add(siteKey);
+            continue;
+          }
         }
       }
 

@@ -28,6 +28,15 @@ export interface Env {
   VAULT: DurableObjectNamespace<Vault>;
   CHAT: DurableObjectNamespace<import("./chat").ChatAgent>;
   LEDGER: DurableObjectNamespace<import("./ledger").SyncLedger>;
+  FS_SYNC: Workflow<import("./fs-sync").SyncParams>;
+  OPT_FLOW?: Workflow<import("./fs-sync").SyncParams | { extra: true }>;
+}
+`,
+      'src/fs-sync.ts': `export type SyncParams = { id: string };
+export class FamilySearchSyncWorkflow {
+  async run(event: unknown, step: unknown) {
+    return event;
+  }
 }
 `,
       'src/chat.ts': `export class ChatAgent {
@@ -108,6 +117,25 @@ export function exploreTool(stub: Pick<DurableObjectStub<Vault>, "explore">) {
 export function lookupTool(stub: ToolContext["stub"]) {
   return stub.datesAfterChecks();
 }
+export interface ToolWrapper {
+  stub: ToolContext["stub"];
+}
+export function lookupFieldHop(cx: ToolWrapper) {
+  return cx.stub.datesAfterChecks();
+}
+export function inlineObjectDestructure(a: { vault: DurableObjectStub<Vault> | null }) {
+  const { vault } = a;
+  return vault?.returnFacts();
+}
+export function inlineParamDestructure({ vault }: { vault: DurableObjectStub<Vault> }) {
+  return vault.emailFacts();
+}
+export function castReceiver(raw: unknown) {
+  return (raw as unknown as Vault).explore();
+}
+export function castStubReceiver(raw: unknown) {
+  return (raw as DurableObjectStub<Vault>).findingSetAside("cast");
+}
 `,
       'src/mcp.ts': `import type { Env } from "./env";
 export function createMcp(env: Env, id: string) {
@@ -130,6 +158,7 @@ export class Workflow {
     await this.env.CHAT.get(doId).roomPost("hi");
     const l = ledgerOf(this.env, doId);
     await l?.forget(["k"]);
+    await this.env.OPT_FLOW?.create({ id: "2", params: { id: "2" } });
   }
 }
 
@@ -140,6 +169,7 @@ export function handleWorker(env: Env, id: string) {
   const ov = ownerVault(env, id);
   ov.emailFacts();
   vaultOf(env, id).findingSetAside("rule1");
+  return env.FS_SYNC.create({ id: "1", params: { id: "1" } });
 }
 
 export function workflowHost(env: Pick<Env, "VAULT"> & { OTHER?: string }, id: string) {
@@ -206,6 +236,11 @@ export function sendTelemetry(room: string, body: string) {
   it('resolves DurableObjectStub<T>, Pick<DurableObjectStub<T>, ...>, ToolContext["stub"], and new Proxy({} as typeof live)', () => {
     expect(hasCall('exploreTool', 'explore', 'vault.ts')).toBe(true);
     expect(hasCall('lookupTool', 'datesAfterChecks', 'vault.ts')).toBe(true);
+    expect(hasCall('lookupFieldHop', 'datesAfterChecks', 'vault.ts')).toBe(true);
+    expect(hasCall('inlineObjectDestructure', 'returnFacts', 'vault.ts')).toBe(true);
+    expect(hasCall('inlineParamDestructure', 'emailFacts', 'vault.ts')).toBe(true);
+    expect(hasCall('castReceiver', 'explore', 'vault.ts')).toBe(true);
+    expect(hasCall('castStubReceiver', 'findingSetAside', 'vault.ts')).toBe(true);
     expect(hasCall('createMcp', 'noteSubscriber', 'vault.ts')).toBe(true);
   });
 
@@ -213,6 +248,11 @@ export function sendTelemetry(room: string, body: string) {
     expect(hasCall('runIntersectHost', 'emailFacts', 'vault.ts')).toBe(true);
     expect(hasCall('runInlineThisPick', 'returnFacts', 'vault.ts')).toBe(true);
     expect(hasCall('workflowHost', 'explore', 'vault.ts')).toBe(true);
+  });
+
+  it('resolves Cloudflare Workflow .create() -> WorkflowEntrypoint.run()', () => {
+    expect(hasCall('handleWorker', 'run', 'fs-sync.ts')).toBe(true);
+    expect(hasCall('step', 'run', 'fs-sync.ts')).toBe(true);
   });
 
   it('extracts navigator.sendBeacon (including optional chaining) and WebSocket route fetches', () => {

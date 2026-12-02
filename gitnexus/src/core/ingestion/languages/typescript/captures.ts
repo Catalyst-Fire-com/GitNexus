@@ -1529,6 +1529,115 @@ function synthesizeTsExpressionTypeBindings(root: SyntaxNode, out: CaptureMatch[
  * walk catches the destructured identifier on a second fixpoint pass.
  * Left as a follow-up optimization.
  */
+const FUNCTION_NODE_TYPE_SET: ReadonlySet<string> = new Set(FUNCTION_NODE_TYPES);
+
+/** Extract direct `prop: Type` signatures from a `type_annotation`'s inline `object_type`. */
+function inlineObjectPropertyTypes(
+  typeAnnotation: SyntaxNode | null,
+): ReadonlyMap<string, SyntaxNode> | null {
+  const objType = typeAnnotation?.namedChildren.find((c) => c !== null && c.type === 'object_type');
+  if (objType === undefined || objType === null) return null;
+  const props = new Map<string, SyntaxNode>();
+  for (const child of objType.namedChildren) {
+    if (child === null || child.type !== 'property_signature') continue;
+    const propName = child.childForFieldName('name')?.text;
+    const propType = child.childForFieldName('type')?.namedChild(0);
+    if (propName !== undefined && propType !== undefined && propType !== null) {
+      props.set(propName, propType);
+    }
+  }
+  return props.size > 0 ? props : null;
+}
+
+/** Find inline `object_type` properties for an enclosing parameter named `paramName`. */
+function findEnclosingParamInlineProps(
+  node: SyntaxNode,
+  paramName: string,
+): ReadonlyMap<string, SyntaxNode> | null {
+  let cur: SyntaxNode | null = node.parent;
+  while (cur !== null && !FUNCTION_NODE_TYPE_SET.has(cur.type)) {
+    cur = cur.parent;
+  }
+  const params = cur?.childForFieldName('parameters');
+  if (params === undefined || params === null) return null;
+  for (const param of params.namedChildren) {
+    if (
+      param === null ||
+      (param.type !== 'required_parameter' && param.type !== 'optional_parameter')
+    ) {
+      continue;
+    }
+    const pattern = param.childForFieldName('pattern');
+    if (pattern?.type === 'identifier' && pattern.text === paramName) {
+      return inlineObjectPropertyTypes(param.childForFieldName('type'));
+    }
+  }
+  return null;
+}
+
+function collectDestructuredFields(
+  objectPattern: SyntaxNode,
+): Array<{ fieldName: string; localName: string; nameNode: SyntaxNode; fieldNode: SyntaxNode }> {
+  const fields: Array<{
+    fieldName: string;
+    localName: string;
+    nameNode: SyntaxNode;
+    fieldNode: SyntaxNode;
+  }> = [];
+  for (const fieldNode of objectPattern.namedChildren) {
+    if (fieldNode === null) continue;
+    if (fieldNode.type === 'shorthand_property_identifier_pattern') {
+      fields.push({
+        fieldName: fieldNode.text,
+        localName: fieldNode.text,
+        nameNode: fieldNode,
+        fieldNode,
+      });
+    } else if (fieldNode.type === 'pair_pattern') {
+      const key = fieldNode.childForFieldName('key');
+      const value = fieldNode.childForFieldName('value');
+      if (key !== null && value !== null && value.type === 'identifier') {
+        fields.push({
+          fieldName: key.text,
+          localName: value.text,
+          nameNode: value,
+          fieldNode,
+        });
+      }
+    }
+  }
+  return fields;
+}
+
+function emitInlineObjectDestructuredBindings(
+  fields: ReadonlyArray<{
+    fieldName: string;
+    localName: string;
+    nameNode: SyntaxNode;
+    fieldNode: SyntaxNode;
+  }>,
+  props: ReadonlyMap<string, SyntaxNode>,
+  out: CaptureMatch[],
+): void {
+  for (const field of fields) {
+    const propTypeNode = props.get(field.fieldName);
+    if (propTypeNode === undefined) continue;
+    out.push({
+      '@type-binding.name': syntheticCapture('@type-binding.name', field.nameNode, field.localName),
+      '@type-binding.type': syntheticCapture(
+        '@type-binding.type',
+        field.fieldNode,
+        propTypeNode.text,
+      ),
+      '@type-binding.annotation': syntheticCapture(
+        '@type-binding.annotation',
+        field.fieldNode,
+        propTypeNode.text,
+      ),
+    });
+  }
+}
+
 function synthesizeDestructuringBindings(root: SyntaxNode, out: CaptureMatch[]): void {
   for (const node of relevantNodesRightFirst(root, ['variable_declarator'])) {
     if (node.type !== 'variable_declarator') continue;
@@ -1538,47 +1647,38 @@ function synthesizeDestructuringBindings(root: SyntaxNode, out: CaptureMatch[]):
     if (nameNode.type !== 'object_pattern') continue;
     if (valueNode.type !== 'identifier') continue;
     const rhsName = valueNode.text;
-    for (const fieldNode of nameNode.namedChildren) {
-      if (fieldNode === null) continue;
-      if (fieldNode.type === 'shorthand_property_identifier_pattern') {
-        // `const { address } = user`
-        const localName = fieldNode.text;
-        out.push({
-          '@type-binding.name': syntheticCapture('@type-binding.name', fieldNode, localName),
-          '@type-binding.type': syntheticCapture(
-            '@type-binding.type',
-            fieldNode,
-            `${rhsName}.${localName}`,
-          ),
-          '@type-binding.destructured': syntheticCapture(
-            '@type-binding.destructured',
-            fieldNode,
-            fieldNode.text,
-          ),
-        });
-      } else if (fieldNode.type === 'pair_pattern') {
-        // `const { address: addr } = user`
-        const key = fieldNode.childForFieldName('key');
-        const value = fieldNode.childForFieldName('value');
-        if (key === null || value === null) continue;
-        if (value.type !== 'identifier') continue;
-        const fieldName = key.text;
-        const localName = value.text;
-        out.push({
-          '@type-binding.name': syntheticCapture('@type-binding.name', value, localName),
-          '@type-binding.type': syntheticCapture(
-            '@type-binding.type',
-            fieldNode,
-            `${rhsName}.${fieldName}`,
-          ),
-          '@type-binding.destructured': syntheticCapture(
-            '@type-binding.destructured',
-            fieldNode,
-            fieldNode.text,
-          ),
-        });
-      }
+    const fields = collectDestructuredFields(nameNode);
+    const inlineProps = findEnclosingParamInlineProps(node, rhsName);
+    if (inlineProps !== null) {
+      emitInlineObjectDestructuredBindings(fields, inlineProps, out);
+      continue;
     }
+    for (const field of fields) {
+      out.push({
+        '@type-binding.name': syntheticCapture(
+          '@type-binding.name',
+          field.nameNode,
+          field.localName,
+        ),
+        '@type-binding.type': syntheticCapture(
+          '@type-binding.type',
+          field.fieldNode,
+          `${rhsName}.${field.fieldName}`,
+        ),
+        '@type-binding.destructured': syntheticCapture(
+          '@type-binding.destructured',
+          field.fieldNode,
+          field.fieldNode.text,
+        ),
+      });
+    }
+  }
+  for (const param of relevantNodesRightFirst(root, ['required_parameter', 'optional_parameter'])) {
+    const pattern = param.childForFieldName('pattern');
+    if (pattern === undefined || pattern === null || pattern.type !== 'object_pattern') continue;
+    const inlineProps = inlineObjectPropertyTypes(param.childForFieldName('type'));
+    if (inlineProps === null) continue;
+    emitInlineObjectDestructuredBindings(collectDestructuredFields(pattern), inlineProps, out);
   }
 }
 

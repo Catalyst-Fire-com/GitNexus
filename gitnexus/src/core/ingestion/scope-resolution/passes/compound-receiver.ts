@@ -722,7 +722,20 @@ function classOfReturnType(
 }
 
 const DO_NAMESPACE_RE = /^(?:[A-Za-z_$][\w$.]*\.)?DurableObjectNamespace<(.+)>$/;
+const WORKFLOW_BINDING_RE = /^(?:[A-Za-z_$][\w$.]*\.)?Workflow<(.+)>$/;
 const INLINE_IMPORT_TYPE_RE = /^import\(\s*(['"])([^'"]+)\1\s*\)\.([A-Za-z_$][\w$]*)$/;
+const INLINE_IMPORT_MODULE_RE = /import\(\s*(['"])([^'"]+)\1\s*\)/;
+
+function filePathMatchesModuleSpec(filePath: string, moduleSpec: string): boolean {
+  const normalizedSpec = moduleSpec.replace(/^(?:\.\.?\/)+/, '').replace(/\.[cm]?[jt]sx?$/, '');
+  if (normalizedSpec.length === 0) return false;
+  const noExt = filePath.replace(/\.[cm]?[jt]sx?$/, '');
+  return (
+    noExt.endsWith(`/${normalizedSpec}`) ||
+    noExt === normalizedSpec ||
+    noExt.endsWith(`/${normalizedSpec}/index`)
+  );
+}
 
 /**
  * Resolve a Durable Object target class name (including `import("./chat").ChatAgent`)
@@ -746,18 +759,54 @@ function resolveDurableObjectTargetClass(
       .map((id) => scopes.defs.get(id))
       .filter((def): def is SymbolDefinition => def !== undefined && isClassLike(def.type));
     if (candidates.length === 1) return candidates[0];
-    const normalizedSpec = moduleSpec.replace(/^\.\//, '').replace(/\.[cm]?[jt]sx?$/, '');
-    const matched = candidates.filter((def) => {
-      const noExt = def.filePath.replace(/\.[cm]?[jt]sx?$/, '');
-      return (
-        noExt.endsWith(`/${normalizedSpec}`) ||
-        noExt === normalizedSpec ||
-        noExt.endsWith(`/${normalizedSpec}/index`)
-      );
-    });
+    const matched = candidates.filter((def) => filePathMatchesModuleSpec(def.filePath, moduleSpec));
     return matched.length === 1 ? matched[0] : undefined;
   }
   return findClassBindingInScope(scopeId, trimmed, scopes);
+}
+
+/**
+ * Resolve a Cloudflare `Workflow<import("./mod").Params>` binding (used with
+ * `.create()` / `.createBatch()`) to the unique WorkflowEntrypoint class in that
+ * target module that defines a `run` method.
+ */
+export function resolveWorkflowCreateTarget(
+  receiverName: string,
+  inScope: ScopeId,
+  scopes: ScopeResolutionIndexes,
+  index: WorkspaceResolutionIndex,
+  options: ResolveCompoundReceiverOptions,
+): SymbolDefinition | undefined {
+  const cleanReceiver = receiverName.replace(/\?\./g, '.').replace(/\?+$/, '').trim();
+  const typeRef = resolveReceiverFieldTypeRef(cleanReceiver, inScope, scopes, index, options, 0);
+  const raw = (typeRef?.declaredSpelling ?? typeRef?.rawName)?.trim();
+  if (raw === undefined || raw.length === 0) return undefined;
+  const workflowText = WORKFLOW_BINDING_RE.test(raw)
+    ? raw
+    : raw
+        .replace(/^(?:(?:undefined|null)\s*\|\s*)+/, '')
+        .replace(/(?:\s*\|\s*(?:undefined|null))+$/, '')
+        .trim();
+  const wfMatch = WORKFLOW_BINDING_RE.exec(workflowText);
+  if (wfMatch === null || wfMatch[1] === undefined) return undefined;
+  const importMatch = INLINE_IMPORT_MODULE_RE.exec(wfMatch[1]);
+  const moduleSpec = importMatch?.[2];
+  if (moduleSpec === undefined) return undefined;
+  const matches = new Map<string, SymbolDefinition>();
+  for (const [filePath, modScope] of index.moduleScopeByFile) {
+    if (!filePathMatchesModuleSpec(filePath, moduleSpec)) continue;
+    for (const refs of modScope.bindings.values()) {
+      for (const ref of refs) {
+        const def = ref.def;
+        if (ref.origin !== 'local' || def.filePath !== filePath || !isClassLike(def.type)) {
+          continue;
+        }
+        const runMethods = options.lookupOwnedMethods?.(def.nodeId, 'run') ?? [];
+        if (runMethods.length > 0) matches.set(def.nodeId, def);
+      }
+    }
+  }
+  return matches.size === 1 ? matches.values().next().value : undefined;
 }
 
 /** Unwrap `DurableObjectNamespace<T>.get(...)` / `.getByName(...)` to `T`. */
@@ -960,6 +1009,36 @@ function boundCalleeReturnType(
     : undefined;
 }
 
+function resolveMemberDeclaredDef(
+  typeRef: TypeRef,
+  scopes: ScopeResolutionIndexes,
+  index: WorkspaceResolutionIndex,
+  options: ResolveCompoundReceiverOptions,
+  depth: number,
+): SymbolDefinition | undefined {
+  const direct = classOfDeclaredType(
+    typeRef,
+    scopes,
+    options,
+    options.stripTypePreservingDecoration,
+  );
+  if (direct !== undefined) return direct;
+  if (
+    depth < COMPOUND_RECEIVER_MAX_DEPTH &&
+    (typeRef.rawName.includes('.') || typeRef.rawName.includes('('))
+  ) {
+    return resolveCompoundReceiverClass(
+      typeRef.rawName,
+      typeRef.declaredAtScope,
+      scopes,
+      index,
+      { ...options, lookupPosition: typeRef.lookupPosition, receiverChain: undefined },
+      depth + 1,
+    );
+  }
+  return undefined;
+}
+
 function typeOfMemberOnClass(
   owner: SymbolDefinition,
   memberName: string,
@@ -967,6 +1046,7 @@ function typeOfMemberOnClass(
   index: WorkspaceResolutionIndex,
   options: ResolveCompoundReceiverOptions,
   invoked = true,
+  depth = 0,
 ): FoldState | undefined {
   const classScopeByDefId = index.classScopeByDefId;
   const ownerChain = [owner.nodeId, ...scopes.methodDispatch.mroFor(owner.nodeId)];
@@ -974,12 +1054,7 @@ function typeOfMemberOnClass(
     const classScope = classScopeByDefId.get(ownerId);
     const memberType = classScope?.typeBindings.get(memberName);
     if (memberType !== undefined) {
-      const def = classOfDeclaredType(
-        memberType,
-        scopes,
-        options,
-        options.stripTypePreservingDecoration,
-      );
+      const def = resolveMemberDeclaredDef(memberType, scopes, index, options, depth);
       // The declared type is reported even when it resolved to no class:
       // `Promise<User>` and `[]Repo` name nothing in the workspace, and an
       // await or index step unwrapping them is exactly how they become
@@ -1011,12 +1086,7 @@ function typeOfMemberOnClass(
       // Same stripper the primary branch above passes. Omitting it here
       // meant a decorated declared type (`*Host`) resolved on one branch and
       // not the other, for the same member of the same class.
-      const def = classOfDeclaredType(
-        hoisted,
-        scopes,
-        options,
-        options.stripTypePreservingDecoration,
-      );
+      const def = resolveMemberDeclaredDef(hoisted, scopes, index, options, depth);
       // Identical to the primary branch: a declared type that named no
       // class is still a usable position when the next step unwraps it.
       // Returning `undefined` here made `svc.getMap()['k'].run()` decline
@@ -1393,6 +1463,115 @@ export function resolveCompoundReceiverTyped(
   return { def, declaredSpelling: spellingDefId === def.nodeId ? spelling : undefined };
 }
 
+const AS_CAST_WRAPPED_GENERIC_RE =
+  /^(?:[A-Za-z_$][\w$.]*\.)?(?:DurableObjectStub|Awaited|NonNullable|Readonly)<(.+)>$/;
+const IGNORED_CAST_TARGET_RE = /^(?:any|unknown|never|const)$/;
+
+/** Scan `text` tracking quotes and delimiter depth, invoking `onTopLevel` at depth 0. */
+function walkTopLevelChars(
+  text: string,
+  onTopLevel: (index: number, depthAfterOpen: number) => void,
+): number {
+  let paren = 0;
+  let angle = 0;
+  let bracket = 0;
+  let brace = 0;
+  let quote: string | undefined;
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i]!;
+    if (quote !== undefined) {
+      if (ch === '\\') i++;
+      else if (ch === quote) quote = undefined;
+      continue;
+    }
+    if (ch === "'" || ch === '"' || ch === '`') {
+      quote = ch;
+      continue;
+    }
+    if (ch === '(') paren++;
+    else if (ch === ')') paren = Math.max(0, paren - 1);
+    else if (ch === '[') bracket++;
+    else if (ch === ']') bracket = Math.max(0, bracket - 1);
+    else if (ch === '{') brace++;
+    else if (ch === '}') brace = Math.max(0, brace - 1);
+    else if (ch === '<') angle++;
+    else if (ch === '>' && text[i - 1] !== '=') angle = Math.max(0, angle - 1);
+    if (quote === undefined) {
+      onTopLevel(i, paren + angle + bracket + brace);
+    }
+  }
+  return paren + angle + bracket + brace;
+}
+
+function stripBalancedOuterParens(text: string): string {
+  let inner = text.trim();
+  while (inner.startsWith('(') && inner.endsWith(')')) {
+    let closedEarly = false;
+    const leftover = walkTopLevelChars(inner, (i, depth) => {
+      if (depth === 0 && i < inner.length - 1) closedEarly = true;
+    });
+    if (closedEarly || leftover !== 0) break;
+    inner = inner.slice(1, -1).trim();
+  }
+  return inner;
+}
+
+/** Extract the RHS type of a top-level TypeScript `expr as Type` cast chain. */
+function extractTsAsCastTarget(text: string): string | undefined {
+  const inner = stripBalancedOuterParens(text);
+  let lastAsEnd = -1;
+  walkTopLevelChars(inner, (i, depth) => {
+    if (depth === 0 && inner.startsWith(' as ', i)) lastAsEnd = i + 4;
+  });
+  if (lastAsEnd === -1) return undefined;
+  const target = stripBalancedOuterParens(inner.slice(lastAsEnd));
+  if (target.length === 0 || IGNORED_CAST_TARGET_RE.test(target)) return undefined;
+  return target;
+}
+
+/** Resolve a TypeScript `as` cast target, unwrapping nullability and `DurableObjectStub<T>`. */
+function resolveTsAsCastTargetClass(
+  targetType: string,
+  inScope: ScopeId,
+  scopes: ScopeResolutionIndexes,
+  options: ResolveCompoundReceiverOptions,
+): SymbolDefinition | undefined {
+  let inner = stripBalancedOuterParens(targetType);
+  for (let i = 0; i < 4; i++) {
+    const parts: string[] = [];
+    let start = 0;
+    walkTopLevelChars(inner, (idx, depth) => {
+      if (depth === 0 && inner[idx] === '|') {
+        parts.push(inner.slice(start, idx).trim());
+        start = idx + 1;
+      }
+    });
+    parts.push(inner.slice(start).trim());
+    const nonNull = parts.filter(
+      (part) => part.length > 0 && part !== 'null' && part !== 'undefined',
+    );
+    if (nonNull.length === 1 && nonNull[0] !== inner) {
+      inner = stripBalancedOuterParens(nonNull[0]!);
+      continue;
+    }
+    const wrapped = AS_CAST_WRAPPED_GENERIC_RE.exec(inner);
+    if (wrapped !== null && wrapped[1] !== undefined) {
+      inner = stripBalancedOuterParens(wrapped[1]);
+      continue;
+    }
+    break;
+  }
+  if (inner.length === 0 || IGNORED_CAST_TARGET_RE.test(inner)) return undefined;
+  return (
+    resolveDurableObjectTargetClass(inner, inScope, scopes) ??
+    findShapeBindingInScope(inScope, inner, scopes, {
+      position: options.lookupPosition,
+      purpose: 'type',
+      onNameFallback: options.onNameFallback,
+    })
+  );
+}
+
 export function resolveCompoundReceiverClass(
   receiverText: string,
   inScope: ScopeId,
@@ -1464,6 +1643,17 @@ export function resolveCompoundReceiverClass(
   }
 
   // ── End pre-processing ─────────────────────────────────────────
+
+  // TypeScript postfix `as` casts (e.g. `(raw as unknown as Vault).method()`
+  // or `(stub as DurableObjectStub<Vault>).method()`): resolve the cast's
+  // target type directly when it narrows the receiver to a workspace class.
+  if (workingText.includes(' as ')) {
+    const castTarget = extractTsAsCastTarget(workingText);
+    if (castTarget !== undefined) {
+      const castDef = resolveTsAsCastTargetClass(castTarget, inScope, scopes, options);
+      if (castDef !== undefined) return castDef;
+    }
+  }
 
   // `typeof expr` type query (e.g. `new Proxy({} as typeof live, {})`):
   // resolve `expr` as a value expression in the binding's scope.
