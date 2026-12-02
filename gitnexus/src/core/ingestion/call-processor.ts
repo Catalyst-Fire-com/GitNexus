@@ -780,6 +780,23 @@ const RESPONSE_ACCESS_BLOCKLIST = new Set([
   'outerHTML',
   'textContent',
   'innerText',
+  // Node http.ServerResponse / Express response methods (`res` is also a server response variable name)
+  'writeHead',
+  'setHeader',
+  'getHeader',
+  'removeHeader',
+  'hasHeader',
+  'getHeaders',
+  'flushHeaders',
+  'headersSent',
+  'statusCode',
+  'statusMessage',
+  'writableEnded',
+  'writableFinished',
+  'end',
+  'write',
+  'sendStatus',
+  'clearCookie',
 ]);
 
 /**

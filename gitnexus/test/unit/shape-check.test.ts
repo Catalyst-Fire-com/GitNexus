@@ -226,4 +226,21 @@ describe('extractConsumerAccessedKeys', () => {
     expect(keys).toContain('target');
     expect(keys).toContain('style');
   });
+
+  it('skips Node http.ServerResponse methods on res', () => {
+    const content = `
+      const resBody = await fetch('https://worker/ledger/note-ready');
+      const data = await resBody.json();
+      function reply(res: http.ServerResponse) {
+        res.setHeader('x-test', '1');
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ jobId: data.jobId }));
+      }
+    `;
+    const keys = extractConsumerAccessedKeys(content);
+    expect(keys).toContain('jobId');
+    expect(keys).not.toContain('writeHead');
+    expect(keys).not.toContain('end');
+    expect(keys).not.toContain('setHeader');
+  });
 });
