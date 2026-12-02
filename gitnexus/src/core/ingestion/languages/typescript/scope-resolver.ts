@@ -60,6 +60,7 @@ import {
   loadNuxtAutoImports,
   type NuxtAutoImportConfig,
 } from './nuxt-auto-imports.js';
+import { loadWranglerBindings, type WranglerBindingsIndex } from './wrangler-bindings.js';
 import { collectEcmaScopeContextPaths } from '../ecma-scope-context.js';
 
 /** Shape the orchestrator threads in via `RunScopeResolutionInput.resolutionConfig`. */
@@ -70,6 +71,8 @@ interface TypescriptResolutionConfig {
   readonly nodeWorkspacePackages: NodeWorkspacePackages | null;
   /** Nuxt/Nitro auto-import map. Null for non-Nuxt projects. */
   readonly nuxtAutoImports: NuxtAutoImportConfig | null;
+  /** Cloudflare Wrangler manifest workflow bindings (`wrangler.jsonc`/`wrangler.json`). */
+  readonly wranglerBindings: WranglerBindingsIndex | null;
 }
 
 const TYPESCRIPT_TYPE_ONLY_BINDING_TYPES = new Set<NodeLabel>([
@@ -107,6 +110,7 @@ async function loadResolutionConfig(repoPath: string, options?: WorkspacePackage
     tsconfigs: await loadTsconfigIndex(repoPath),
     nodeWorkspacePackages: await loadNodeWorkspacePackages(repoPath, options),
     nuxtAutoImports: await loadNuxtAutoImports(repoPath),
+    wranglerBindings: await loadWranglerBindings(repoPath),
   };
 }
 

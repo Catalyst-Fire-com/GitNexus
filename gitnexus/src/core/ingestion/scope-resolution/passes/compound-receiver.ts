@@ -21,6 +21,10 @@
  */
 
 import { declaredNamespaceValue } from '../scope/published-namespace-member.js';
+import {
+  wranglerWorkflowsForFile,
+  type WranglerBindingsIndex,
+} from '../../languages/typescript/wrangler-bindings.js';
 import type { Range, Scope, ScopeId, SymbolDefinition, TypeRef } from 'gitnexus-shared';
 import type { ElementAccessRoute, ScopeResolver } from '../contract/scope-resolver.js';
 import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
@@ -227,6 +231,8 @@ interface ResolveCompoundReceiverOptions {
    *  declared and returned receiver types (member, head and fold lookups).
    *  Absent ⇒ `rawName` alone, exactly as before. */
   readonly qualifiedTypeLookupSpelling?: ScopeResolver['qualifiedTypeLookupSpelling'];
+  /** Authoritative Cloudflare Wrangler workflow bindings from `wrangler.jsonc`/`wrangler.json`. */
+  readonly wranglerBindings?: WranglerBindingsIndex | null;
 }
 
 /** The options the two declared-type lookups below read. */
@@ -761,20 +767,49 @@ function filePathMatchesModuleSpec(filePath: string, moduleSpec: string): boolea
 interface IndexedModuleFiles {
   readonly byBase: ReadonlyMap<string, readonly string[]>;
   readonly classesByFile: ReadonlyMap<string, readonly SymbolDefinition[]>;
+  readonly classesByName: ReadonlyMap<string, readonly SymbolDefinition[]>;
 }
 
 const moduleFileIndexCache = new WeakMap<WorkspaceResolutionIndex, IndexedModuleFiles>();
+const workflowEntrypointIdsCache = new WeakMap<ScopeResolutionIndexes, ReadonlySet<string>>();
+
+function getWorkflowEntrypointClassIds(scopes: ScopeResolutionIndexes): ReadonlySet<string> {
+  const cached = workflowEntrypointIdsCache.get(scopes);
+  if (cached !== undefined) return cached;
+  const ids = new Set<string>();
+  for (const site of scopes.referenceSites) {
+    if (site.kind !== 'inherits') continue;
+    const baseName = site.name.split('<', 1)[0]!.trim();
+    if (baseName !== 'WorkflowEntrypoint' && !baseName.endsWith('.WorkflowEntrypoint')) continue;
+    const cls = findEnclosingClassDef(site.inScope, scopes);
+    if (cls !== undefined) ids.add(cls.nodeId);
+  }
+  workflowEntrypointIdsCache.set(scopes, ids);
+  return ids;
+}
 
 function getIndexedModuleFiles(index: WorkspaceResolutionIndex): IndexedModuleFiles {
   let cached = moduleFileIndexCache.get(index);
   if (cached !== undefined) return cached;
   const byBase = new Map<string, string[]>();
   const classesByFile = new Map<string, SymbolDefinition[]>();
+  const classesByName = new Map<string, SymbolDefinition[]>();
+  const seenClassByName = new Map<string, Set<string>>();
   const addBase = (key: string, filePath: string): void => {
     if (key.length === 0) return;
     let bucket = byBase.get(key);
     if (bucket === undefined) byBase.set(key, (bucket = []));
     bucket.push(filePath);
+  };
+  const addNamedClass = (name: string, def: SymbolDefinition): void => {
+    if (name.length === 0) return;
+    let seen = seenClassByName.get(name);
+    if (seen === undefined) seenClassByName.set(name, (seen = new Set()));
+    if (seen.has(def.nodeId)) return;
+    seen.add(def.nodeId);
+    let bucket = classesByName.get(name);
+    if (bucket === undefined) classesByName.set(name, (bucket = []));
+    bucket.push(def);
   };
   for (const [filePath, modScope] of index.moduleScopeByFile) {
     const noExt = filePath.replace(/\.[cm]?[jt]sx?$/, '');
@@ -791,12 +826,18 @@ function getIndexedModuleFiles(index: WorkspaceResolutionIndex): IndexedModuleFi
         const def = ref.def;
         if (ref.origin === 'local' && def.filePath === filePath && isClassLike(def.type)) {
           localClasses.push(def);
+          addNamedClass(def.qualifiedName, def);
+          const sep = Math.max(
+            def.qualifiedName.lastIndexOf('.'),
+            def.qualifiedName.lastIndexOf('::'),
+          );
+          if (sep >= 0) addNamedClass(def.qualifiedName.slice(sep + 1), def);
         }
       }
     }
     if (localClasses.length > 0) classesByFile.set(filePath, localClasses);
   }
-  cached = { byBase, classesByFile };
+  cached = { byBase, classesByFile, classesByName };
   moduleFileIndexCache.set(index, cached);
   return cached;
 }
@@ -947,22 +988,121 @@ function resolveDurableObjectTargetClass(
   return findClassBindingInScope(scopeId, trimmed, scopes);
 }
 
+export interface WorkflowCreateTargetMatch {
+  readonly def: SymbolDefinition;
+  readonly reason: 'workflow-dispatch' | 'workflow-dispatch-type-inferred';
+  readonly confidence: number;
+}
+
+function inWorkerDir(filePath: string, dir: string): boolean {
+  return dir === '' || filePath.startsWith(`${dir}/`);
+}
+
+function extractWorkflowBindingName(
+  cleanReceiver: string,
+  inScope: ScopeId,
+  scopes: ScopeResolutionIndexes,
+  options: ResolveCompoundReceiverOptions,
+): string | undefined {
+  const parts = splitChainAtTopLevel(cleanReceiver);
+  if (parts.length >= 2) {
+    const tail = stripCallParens(parts[parts.length - 1]!)
+      .replace(/[?!]+$/g, '')
+      .trim();
+    return /^[A-Za-z_$][\w$]*$/.test(tail) ? tail : undefined;
+  }
+  if (parts.length === 1) {
+    const rawIdent = stripCallParens(parts[0]!)
+      .replace(/[?!]+$/g, '')
+      .trim();
+    if (/^[A-Za-z_$][\w$]*$/.test(rawIdent)) {
+      const tb = findReceiverTypeBinding(inScope, rawIdent, scopes, {
+        position: options.lookupPosition,
+      });
+      const aliasExpr = tb?.rawName
+        .replace(/\?\./g, '.')
+        .replace(/[?!]+$/g, '')
+        .trim();
+      if (aliasExpr !== undefined && aliasExpr.includes('.')) {
+        const aliasParts = splitChainAtTopLevel(aliasExpr);
+        const tail =
+          aliasParts.length >= 2
+            ? stripCallParens(aliasParts[aliasParts.length - 1]!)
+                .replace(/[?!]+$/g, '')
+                .trim()
+            : '';
+        if (/^[A-Za-z_$][\w$]*$/.test(tail)) return tail;
+      }
+      return rawIdent;
+    }
+  }
+  return undefined;
+}
+
 /**
- * Resolve a Cloudflare `Workflow<import("./mod").Params>` binding (used with
- * `.create()` / `.createBatch()`) to the unique WorkflowEntrypoint class in that
- * target module that defines a `run` method.
+ * Resolve a Cloudflare `Workflow` binding (used with `.create()` / `.createBatch()`):
+ *   1. Authoritatively via `wrangler.jsonc` (`binding -> class_name / script_name`)
+ *      preferring `WorkflowEntrypoint` subclasses (`workflow-dispatch`, `0.95`).
+ *   2. Falling back to `Workflow<import("./mod").Params>` type inference when no
+ *      Wrangler manifest entry resolves it (`workflow-dispatch-type-inferred`, `0.85`).
  */
 export function resolveWorkflowCreateTarget(
   receiverName: string,
+  callerFilePath: string,
   inScope: ScopeId,
   scopes: ScopeResolutionIndexes,
   index: WorkspaceResolutionIndex,
   options: ResolveCompoundReceiverOptions,
-): SymbolDefinition | undefined {
+): WorkflowCreateTargetMatch | undefined {
   const cleanReceiver = receiverName
     .replace(/\?\./g, '.')
     .replace(/[?!]+$/g, '')
     .trim();
+  const indexed = getIndexedModuleFiles(index);
+  const workflowEntrypointIds = getWorkflowEntrypointClassIds(scopes);
+
+  if (options.wranglerBindings != null) {
+    const bindingName = extractWorkflowBindingName(cleanReceiver, inScope, scopes, options);
+    if (bindingName !== undefined) {
+      const entries = wranglerWorkflowsForFile(
+        options.wranglerBindings,
+        callerFilePath,
+        bindingName,
+      );
+      const configMatches = new Map<string, SymbolDefinition>();
+      for (const entry of entries) {
+        let candidates = (indexed.classesByName.get(entry.className) ?? []).filter(
+          (def) => (options.lookupOwnedMethods?.(def.nodeId, 'run') ?? []).length > 0,
+        );
+        if (candidates.length > 1) {
+          const entrypoints = candidates.filter((def) => workflowEntrypointIds.has(def.nodeId));
+          if (entrypoints.length > 0) candidates = entrypoints;
+        }
+        if (candidates.length > 1 && entry.scriptName !== undefined) {
+          const scriptDir = options.wranglerBindings.scriptDirByName.get(entry.scriptName);
+          if (scriptDir !== undefined) {
+            const inScript = candidates.filter((def) => inWorkerDir(def.filePath, scriptDir));
+            if (inScript.length > 0) candidates = inScript;
+          }
+        }
+        if (candidates.length > 1) {
+          const inOwner = candidates.filter((def) => inWorkerDir(def.filePath, entry.workerDir));
+          if (inOwner.length > 0) candidates = inOwner;
+        }
+        if (candidates.length === 1) {
+          configMatches.set(candidates[0]!.nodeId, candidates[0]!);
+        }
+      }
+      if (configMatches.size === 1) {
+        return {
+          def: configMatches.values().next().value!,
+          reason: 'workflow-dispatch',
+          confidence: 0.95,
+        };
+      }
+    }
+  }
+
   let typeRef = resolveReceiverFieldTypeRef(cleanReceiver, inScope, scopes, index, options, 0);
   let raw = (typeRef?.declaredSpelling ?? typeRef?.rawName)?.trim();
   if (
@@ -1001,15 +1141,25 @@ export function resolveWorkflowCreateTarget(
   const moduleSpec = importMatch?.[2];
   if (moduleSpec === undefined) return undefined;
   const matches = new Map<string, SymbolDefinition>();
-  const classesByFile = getIndexedModuleFiles(index).classesByFile;
   for (const filePath of candidateFilesForModuleSpec(moduleSpec, index)) {
     if (!filePathMatchesModuleSpec(filePath, moduleSpec)) continue;
-    for (const def of classesByFile.get(filePath) ?? []) {
+    for (const def of indexed.classesByFile.get(filePath) ?? []) {
       const runMethods = options.lookupOwnedMethods?.(def.nodeId, 'run') ?? [];
       if (runMethods.length > 0) matches.set(def.nodeId, def);
     }
   }
-  return matches.size === 1 ? matches.values().next().value : undefined;
+  let narrowed = [...matches.values()];
+  if (narrowed.length > 1) {
+    const entrypoints = narrowed.filter((def) => workflowEntrypointIds.has(def.nodeId));
+    if (entrypoints.length > 0) narrowed = entrypoints;
+  }
+  return narrowed.length === 1
+    ? {
+        def: narrowed[0]!,
+        reason: 'workflow-dispatch-type-inferred',
+        confidence: 0.85,
+      }
+    : undefined;
 }
 
 /** Unwrap `DurableObjectNamespace<T>.get(...)` / `.getByName(...)` to `T`. */

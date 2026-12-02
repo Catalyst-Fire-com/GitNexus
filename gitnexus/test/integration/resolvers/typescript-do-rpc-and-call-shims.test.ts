@@ -21,6 +21,37 @@ describe('TypeScript DO stub RPC, .call(this) shims, and barrel namespaces', () 
     repoDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gn-ts-do-call-'));
     writeFixtureRepo(repoDir, {
       'package.json': '{ "name": "do-rpc-test", "private": true }\n',
+      'wrangler.jsonc': `{
+        // Root worker workflow bindings (config-authoritative)
+        "name": "do-rpc-front",
+        "workflows": [
+          { "name": "fs-sync", "binding": "FS_SYNC", "class_name": "FamilySearchSyncWorkflow" }
+        ]
+      }\n`,
+      'vault/wrangler.jsonc': `{
+        "env": {
+          "production": {
+            "name": "do-rpc-vault",
+            "workflows": [
+              { "name": "import-flow", "binding": "IMPORT_FLOW", "class_name": "ImportWorkflow", "script_name": "do-rpc-derive" }
+            ]
+          }
+        }
+      }\n`,
+      'derive/wrangler.jsonc': `{ "env": { "production": { "name": "do-rpc-derive" } } }\n`,
+      'derive/import-flow.ts': `class WorkflowEntrypoint<E = unknown, P = unknown> {}
+export class OtherImportHelper {
+  async run(x: unknown) { return x; }
+}
+export class ImportWorkflow extends WorkflowEntrypoint {
+  async run(event: unknown) { return event; }
+}
+`,
+      'vault/runner.ts': `import type { Env } from "../src/env";
+export function vaultRun(env: Env) {
+  return env.IMPORT_FLOW.create({ id: "imp-1", params: {} });
+}
+`,
       'tsconfig.json':
         '{ "compilerOptions": { "target": "ES2022", "module": "ESNext", "moduleResolution": "Bundler" } }\n',
       'src/env.ts': `import type { Vault } from "./vault";
@@ -30,10 +61,17 @@ export interface Env {
   LEDGER: DurableObjectNamespace<import("./ledger").SyncLedger>;
   FS_SYNC: Workflow<import("./fs-sync").SyncParams>;
   OPT_FLOW?: Workflow<import("./fs-sync").SyncParams | { extra: true }>;
+  IMPORT_FLOW: Workflow<unknown>;
 }
 `,
-      'src/fs-sync.ts': `export type SyncParams = { id: string };
-export class FamilySearchSyncWorkflow {
+      'src/fs-sync.ts': `class WorkflowEntrypoint<E = unknown, P = unknown> {}
+export type SyncParams = { id: string };
+export class DecoyRunner {
+  async run(event: unknown) {
+    return event;
+  }
+}
+export class FamilySearchSyncWorkflow extends WorkflowEntrypoint {
   async run(event: unknown, step: unknown) {
     return event;
   }
@@ -303,14 +341,34 @@ export function sendTelemetry(room: string, body: string) {
     expect(hasCall('workflowHost', 'explore', 'vault.ts')).toBe(true);
   });
 
-  it('resolves Cloudflare Workflow .create() -> WorkflowEntrypoint.run()', () => {
+  it('resolves Cloudflare Workflow .create() -> WorkflowEntrypoint.run() from wrangler.jsonc (config) and type-inference fallback', () => {
     expect(hasCall('handleWorker', 'run', 'fs-sync.ts')).toBe(true);
+    expect(hasCall('vaultRun', 'run', 'import-flow.ts')).toBe(true);
     expect(hasCall('step', 'run', 'fs-sync.ts')).toBe(true);
     expect(hasCall('sweepLocal', 'run', 'fs-sync.ts')).toBe(true);
-    const wfReasons = getRelationships(result, 'CALLS')
-      .filter((c) => c.source === 'handleWorker' && c.target === 'run')
-      .map((c) => c.rel.reason);
-    expect(wfReasons).toContain('workflow-dispatch');
+
+    const calls = getRelationships(result, 'CALLS');
+    const configEdge = calls.find(
+      (c) =>
+        c.source === 'handleWorker' &&
+        c.target === 'run' &&
+        c.targetFilePath.includes('fs-sync.ts'),
+    );
+    expect(configEdge?.rel.reason).toBe('workflow-dispatch');
+    expect(configEdge?.rel.confidence).toBe(0.95);
+
+    const scriptConfigEdge = calls.find(
+      (c) =>
+        c.source === 'vaultRun' &&
+        c.target === 'run' &&
+        c.targetFilePath.includes('import-flow.ts'),
+    );
+    expect(scriptConfigEdge?.rel.reason).toBe('workflow-dispatch');
+    expect(scriptConfigEdge?.rel.confidence).toBe(0.95);
+
+    const inferredEdge = calls.find((c) => c.source === 'sweepLocal' && c.target === 'run');
+    expect(inferredEdge?.rel.reason).toBe('workflow-dispatch-type-inferred');
+    expect(inferredEdge?.rel.confidence).toBe(0.85);
   });
 
   it('resolves dynamic import() namespaces, lazy Promise<typeof import()> loaders, and .call() on dynamic imports', () => {

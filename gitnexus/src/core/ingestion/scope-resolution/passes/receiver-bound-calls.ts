@@ -113,6 +113,7 @@ import {
   resolveWorkflowCreateTarget,
   type FoldedReceiverPosition,
 } from '../passes/compound-receiver.js';
+import type { WranglerBindingsIndex } from '../../languages/typescript/wrangler-bindings.js';
 import {
   erasedTypeApplication,
   stripTemplateArguments,
@@ -721,6 +722,8 @@ interface ReceiverBoundOptions {
   readonly functionLocalValueDefIds?: ReadonlySet<string>;
   /** True when `onSelectedCall` only updates `scope.typeBindings` with fresh `TypeRef`s. */
   readonly stableTypeBindings?: boolean;
+  /** Per-language resolution configuration (e.g., TS wrangler workflow bindings). */
+  readonly resolutionConfig?: unknown;
   /** Only these files have call sites to revisit. Declarations from all files remain visible. */
   readonly siteFiles?: readonly ParsedFile[];
   /** Stable pass identity for provider indexes shared with return propagation. */
@@ -1130,6 +1133,11 @@ function emitReceiverBoundCallsInPass(
     resolveThisViaEnclosingClass: provider.resolveThisViaEnclosingClass,
     qualifiedTypeSpellings: provider.resolveQualifiedTypeSpellings === true,
     resolveQualifiedCallee,
+    wranglerBindings: (
+      options.resolutionConfig as
+        | { readonly wranglerBindings?: WranglerBindingsIndex | null }
+        | undefined
+    )?.wranglerBindings,
   };
   // Loop-invariant: every hook comes off the pass arguments, so the evidence for
   // `classifyReceiverOrigin` is built once here rather than per dropped site.
@@ -2258,18 +2266,18 @@ function emitReceiverBoundCallsInPass(
         if (site.kind !== 'call' || (memberName !== 'create' && memberName !== 'createBatch')) {
           return false;
         }
-        const wfClass = resolveWorkflowCreateTarget(
+        const wfTarget = resolveWorkflowCreateTarget(
           receiverName,
+          parsed.filePath,
           site.inScope,
           scopes,
           index,
           fileCompoundOpts,
         );
         const runDef =
-          wfClass === undefined ? undefined : findOwnedMember(wfClass.nodeId, 'run', model);
-        if (runDef === undefined) return false;
+          wfTarget === undefined ? undefined : findOwnedMember(wfTarget.def.nodeId, 'run', model);
+        if (wfTarget === undefined || runDef === undefined) return false;
         compoundReceiverUnresolved = false;
-        const reason = 'workflow-dispatch';
         recordMember(runDef);
         const ok = tryEmitEdge(
           graph,
@@ -2277,9 +2285,9 @@ function emitReceiverBoundCallsInPass(
           nodeLookup,
           site,
           runDef,
-          reason,
+          wfTarget.reason,
           seen,
-          0.85,
+          wfTarget.confidence,
           collapse,
           calleeCapture,
         );

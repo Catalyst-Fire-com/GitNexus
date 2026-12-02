@@ -438,7 +438,7 @@ async function findTsconfigFiles(repoRoot: string): Promise<string[]> {
 }
 
 /** Strip comments and trailing commas — tsconfig is JSONC, not JSON. */
-function parseJsonc(raw: string): Record<string, unknown> {
+export function parseJsonc(raw: string): Record<string, unknown> {
   const withoutComments = raw
     .replace(/\\"|"(?:\\"|[^"])*"|(\/\/.*$)|(\/\*[\s\S]*?\*\/)/gm, (match, line, block) =>
       line !== undefined || block !== undefined ? '' : match,
