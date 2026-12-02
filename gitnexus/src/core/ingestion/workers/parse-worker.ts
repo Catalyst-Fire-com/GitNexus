@@ -430,6 +430,7 @@ export interface ExtractedToolDef {
   description: string;
   lineNumber: number;
   handlerNodeId?: string;
+  handlerName?: string;
   /** Unresolved registrations must not inherit unrelated same-file flows. */
   allowFileFallback?: false;
 }

@@ -522,4 +522,28 @@ describe('SDK tool registration extraction', () => {
       ['named_inline_fn', 'Function:src/server.ts:personTool#0'],
     ]);
   });
+
+  it('extracts raw.set("<tool>", { schema, run }) registrations without false-positiving ordinary Map.set calls', () => {
+    const source = `
+      import { handleExplorePerson } from './explore-person';
+      import { listThreadsHandler } from './sessions-list';
+      export function registerTools(raw: Map<string, unknown>, cache: Map<string, unknown>, cx: { handleSubscriberAccount: () => void }) {
+        cache.set('not_a_tool', { a: 1 });
+        raw.set('person', { schema: {}, run: (a: never) => handleExplorePerson(ex, a) });
+        raw.set('threads', { schema: {}, run: listThreadsHandler });
+        raw.set('account', { schema: {}, run: cx.handleSubscriberAccount });
+      }
+    `;
+    const tree = tsParser.parse(source);
+    expect(
+      extractToolDefinitions(tree, 'src/tools/explore.ts').map((t) => ({
+        toolName: t.toolName,
+        handlerName: t.handlerName,
+      })),
+    ).toEqual([
+      { toolName: 'person', handlerName: 'handleExplorePerson' },
+      { toolName: 'threads', handlerName: 'listThreadsHandler' },
+      { toolName: 'account', handlerName: 'handleSubscriberAccount' },
+    ]);
+  });
 });

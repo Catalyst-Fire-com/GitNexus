@@ -22,11 +22,50 @@ export interface ToolDef {
   filePath: string;
   description: string;
   handlerNodeId?: string;
+  handlerName?: string;
   allowFileFallback?: false;
 }
 
 export interface ToolsOutput {
   toolDefs: ToolDef[];
+}
+
+function buildCallableByNameIndex(
+  graph: PipelineContext['graph'],
+): Map<string, Array<{ id: string; filePath: string }>> {
+  const byName = new Map<string, Array<{ id: string; filePath: string }>>();
+  for (const node of graph.iterNodes()) {
+    if (node.label !== 'Function' && node.label !== 'Method') continue;
+    const name = node.properties.name;
+    const filePath = node.properties.filePath;
+    if (typeof name !== 'string' || typeof filePath !== 'string') continue;
+    let list = byName.get(name);
+    if (list === undefined) {
+      list = [];
+      byName.set(name, list);
+    }
+    list.push({ id: node.id, filePath });
+  }
+  return byName;
+}
+
+function resolveHandlerByName(
+  byName: Map<string, Array<{ id: string; filePath: string }>>,
+  handlerName: string,
+  fromFilePath: string,
+): string | undefined {
+  const candidates = byName.get(handlerName);
+  if (candidates === undefined || candidates.length === 0) return undefined;
+  const sameFile = candidates.filter((c) => c.filePath === fromFilePath);
+  if (sameFile.length === 1) return sameFile[0]!.id;
+  const dir = fromFilePath.includes('/')
+    ? fromFilePath.slice(0, fromFilePath.lastIndexOf('/') + 1)
+    : '';
+  if (dir.length > 0) {
+    const sameDir = candidates.filter((c) => c.filePath.startsWith(dir));
+    if (sameDir.length === 1) return sameDir[0]!.id;
+  }
+  return candidates.length === 1 ? candidates[0]!.id : undefined;
 }
 
 export const toolsPhase: PipelinePhase<ToolsOutput> = {
@@ -39,19 +78,29 @@ export const toolsPhase: PipelinePhase<ToolsOutput> = {
   ): Promise<ToolsOutput> {
     const { allToolDefs, allPaths } = getPhaseOutput<ParseOutput>(deps, 'parse');
 
+    const callablesByName = allToolDefs.some((td) => td.handlerName !== undefined)
+      ? buildCallableByNameIndex(ctx.graph)
+      : undefined;
+
     const toolDefs: ToolDef[] = [];
     const seenToolNames = new Set<string>();
 
     for (const td of allToolDefs) {
       if (seenToolNames.has(td.toolName)) continue;
       seenToolNames.add(td.toolName);
-      const handlerNodeId =
+      const namedHandlerId =
+        td.handlerName !== undefined && callablesByName !== undefined
+          ? resolveHandlerByName(callablesByName, td.handlerName, td.filePath)
+          : undefined;
+      const fallbackHandlerId =
         td.handlerNodeId && ctx.graph.getNode(td.handlerNodeId) ? td.handlerNodeId : undefined;
+      const handlerNodeId = namedHandlerId ?? fallbackHandlerId;
       toolDefs.push({
         name: td.toolName,
         filePath: td.filePath,
         description: td.description,
         ...(handlerNodeId !== undefined ? { handlerNodeId } : {}),
+        ...(td.handlerName !== undefined ? { handlerName: td.handlerName } : {}),
         ...(td.allowFileFallback === false ? { allowFileFallback: false as const } : {}),
       });
     }

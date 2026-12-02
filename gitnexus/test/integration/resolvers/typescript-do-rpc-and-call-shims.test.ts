@@ -161,6 +161,13 @@ export async function publishUserTree(this: unknown, x: number) {
   return x;
 }
 `,
+      'src/tools/explore-person.ts': `export const handleExplorePerson = async (x: number) => x;
+`,
+      'src/tools/explore.ts': `import { handleExplorePerson } from "./explore-person";
+export function registerTools(raw: Map<string, unknown>) {
+  raw.set("person", { schema: {}, run: (a: number) => handleExplorePerson(a) });
+}
+`,
       'src/worker.ts': `import type { Env } from "./env";
 import { vaultOf, ownerVault } from "./family-view";
 import { ledgerOf } from "./ledger-binding";
@@ -284,6 +291,18 @@ export function sendTelemetry(room: string, body: string) {
     expect(hasCall('routeDynamic', 'handleDownload', 'mcp-download.ts')).toBe(true);
     expect(hasCall('routeDynamic', 'clearUserTree', 'gen-dyn.ts')).toBe(true);
     expect(hasCall('routeDynamic', 'publishUserTree', 'gen-dyn.ts')).toBe(true);
+  });
+
+  it('links raw.set("<tool>", { schema, run }) MCP tool registrations to their handlers via HANDLES_TOOL', () => {
+    const handlesTool = getRelationships(result, 'HANDLES_TOOL');
+    expect(
+      handlesTool.some(
+        (e) =>
+          e.source === 'handleExplorePerson' &&
+          e.sourceFilePath.includes('explore-person.ts') &&
+          e.target === 'person',
+      ),
+    ).toBe(true);
   });
 
   it('extracts navigator.sendBeacon (including optional chaining) and WebSocket route fetches', () => {

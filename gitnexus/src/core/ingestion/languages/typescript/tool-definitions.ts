@@ -330,20 +330,115 @@ function toolNameFromArg(node: SyntaxNode, scope: Scope): string | null {
   return plainString(value);
 }
 
-/** Direct SDK registrations only; no wrapper, alias-chain or runtime-value inference. */
+function unwrapSingleCallExpr(node: SyntaxNode | null): SyntaxNode | null {
+  let cur = node;
+  while (cur !== null) {
+    if (
+      cur.type === 'parenthesized_expression' ||
+      cur.type === 'await_expression' ||
+      cur.type === 'as_expression' ||
+      cur.type === 'non_null_expression'
+    ) {
+      cur = cur.namedChild(0);
+      continue;
+    }
+    if (cur.type === 'statement_block') {
+      const stmts = cur.namedChildren.filter((c) => c.type !== 'comment');
+      if (stmts.length !== 1) return null;
+      const only = stmts[0]!;
+      if (only.type === 'return_statement' || only.type === 'expression_statement') {
+        cur = only.namedChild(0);
+        continue;
+      }
+      return null;
+    }
+    break;
+  }
+  return cur;
+}
+
+function extractHandlerName(node: SyntaxNode): string | undefined {
+  if (node.type === 'identifier') return node.text;
+  if (node.type === 'member_expression') {
+    const prop = node.childForFieldName('property');
+    return prop?.type === 'property_identifier' ? prop.text : undefined;
+  }
+  if (
+    node.type === 'arrow_function' ||
+    node.type === 'function_expression' ||
+    node.type === 'method_definition'
+  ) {
+    const expr = unwrapSingleCallExpr(node.childForFieldName('body'));
+    if (expr?.type === 'call_expression') {
+      const fn = expr.childForFieldName('function');
+      if (fn?.type === 'identifier') return fn.text;
+      if (fn?.type === 'member_expression') {
+        const prop = fn.childForFieldName('property');
+        return prop?.type === 'property_identifier' ? prop.text : undefined;
+      }
+    }
+  }
+  return undefined;
+}
+
+function enclosingCallableId(
+  node: SyntaxNode,
+  callableBindings: ReadonlyMap<number, string> | undefined,
+): string | undefined {
+  if (!callableBindings) return undefined;
+  let cur: SyntaxNode | null = node.parent;
+  while (cur !== null) {
+    if (FUNCTIONS.has(cur.type)) {
+      const fnName = cur.childForFieldName('name');
+      const id =
+        callableBindings.get(cur.id) ?? (fnName ? callableBindings.get(fnName.id) : undefined);
+      if (id !== undefined) return id;
+    }
+    cur = cur.parent;
+  }
+  return undefined;
+}
+
+function extractMapToolConfig(
+  config: SyntaxNode,
+): { description: string; runNode: SyntaxNode } | null {
+  if (config.type !== 'object') return null;
+  let hasSchema = false;
+  let runNode: SyntaxNode | undefined;
+  for (const child of config.namedChildren) {
+    if (child.type === 'comment') continue;
+    const key = child.childForFieldName('key') ?? child.childForFieldName('name');
+    const prop =
+      child.type === 'shorthand_property_identifier' ? child.text : key && propertyName(key);
+    if (prop === 'schema' || prop === 'inputSchema') {
+      hasSchema = true;
+    } else if (prop === 'run') {
+      if (child.type === 'pair') {
+        runNode = child.childForFieldName('value') ?? undefined;
+      } else if (child.type === 'method_definition') {
+        runNode = child;
+      }
+    }
+  }
+  if (!hasSchema || runNode === undefined) return null;
+  return { description: descriptionFromConfig(config), runNode };
+}
+
+/** Direct SDK and Map (`raw.set(name, { schema, run })`) registrations. */
 export function extractToolDefinitions(
   tree: Parser.Tree,
   filePath: string,
   lineOffset = 0,
   callableBindings?: ReadonlyMap<number, string>,
 ): ExtractedToolDef[] {
-  // Ordinary files need no lexical walk; every supported receiver originates here.
+  // Ordinary files need no lexical walk when neither SDK imports nor `.set(` exist.
   const importsSdk = tree.rootNode.namedChildren.some((node) => {
     if (node.type !== 'import_statement') return false;
     const source = node.childForFieldName('source');
     return source !== null && SDK_MODULES.has(plainString(source) ?? '');
   });
-  if (!importsSdk) return [];
+  const hasMapToolSet = tree.rootNode.text.includes('.set(');
+  if (!importsSdk && !hasMapToolSet) return [];
 
   const { scopes, calls } = collectBindings(tree.rootNode);
   const definitions: ExtractedToolDef[] = [];
@@ -352,37 +447,62 @@ export function extractToolDefinitions(
     if (call.hasError || callee?.type !== 'member_expression') continue;
     const receiver = callee.childForFieldName('object');
     const method = callee.childForFieldName('property');
-    if (
-      !receiver ||
-      method?.type !== 'property_identifier' ||
-      (method.text !== 'registerTool' && method.text !== 'tool') ||
-      !sdkReceiver(receiver, scopes.get(call.id)!, scopes)
-    )
-      continue;
+    if (!receiver || method?.type !== 'property_identifier') continue;
+    const callScope = scopes.get(call.id)!;
     const args =
       call
         .childForFieldName('arguments')
         ?.namedChildren.filter((child) => child.type !== 'comment') ?? [];
     if (args.some((arg) => arg.type === 'spread_element')) continue;
-    if (method.text === 'registerTool' ? args.length !== 3 : args.length < 2 || args.length > 5)
+
+    if (
+      importsSdk &&
+      (method.text === 'registerTool' || method.text === 'tool') &&
+      sdkReceiver(receiver, callScope, scopes)
+    ) {
+      if (method.text === 'registerTool' ? args.length !== 3 : args.length < 2 || args.length > 5)
+        continue;
+      const toolName = toolNameFromArg(args[0], callScope);
+      if (toolName === null) continue;
+      const description =
+        method.text === 'registerTool'
+          ? descriptionFromConfig(args[1])
+          : args.length > 2
+            ? (plainString(args[1]) ?? '')
+            : '';
+      const handler = handlerNodeId(args[args.length - 1], callScope, callableBindings);
+      definitions.push({
+        filePath,
+        toolName,
+        description,
+        lineNumber: call.startPosition.row + 1 + lineOffset,
+        ...(handler !== undefined ? { handlerNodeId: handler } : {}),
+        allowFileFallback: false,
+      });
       continue;
-    const toolName = toolNameFromArg(args[0], scopes.get(call.id)!);
-    if (toolName === null) continue;
-    const description =
-      method.text === 'registerTool'
-        ? descriptionFromConfig(args[1])
-        : args.length > 2
-          ? (plainString(args[1]) ?? '')
-          : '';
-    const handler = handlerNodeId(args[args.length - 1], scopes.get(call.id)!, callableBindings);
-    definitions.push({
-      filePath,
-      toolName,
-      description,
-      lineNumber: call.startPosition.row + 1 + lineOffset,
-      ...(handler !== undefined ? { handlerNodeId: handler } : {}),
-      allowFileFallback: false,
-    });
+    }
+
+    if (method.text === 'set' && args.length === 2) {
+      const mapCfg = extractMapToolConfig(args[1]);
+      if (mapCfg === null) continue;
+      const toolName = toolNameFromArg(args[0], callScope);
+      if (toolName === null) continue;
+      const directHandler = handlerNodeId(mapCfg.runNode, callScope, callableBindings);
+      const handlerName =
+        directHandler === undefined ? extractHandlerName(mapCfg.runNode) : undefined;
+      const fallbackEnclosing =
+        directHandler === undefined ? enclosingCallableId(call, callableBindings) : undefined;
+      const resolvedNodeId = directHandler ?? fallbackEnclosing;
+      definitions.push({
+        filePath,
+        toolName,
+        description: mapCfg.description,
+        lineNumber: call.startPosition.row + 1 + lineOffset,
+        ...(resolvedNodeId !== undefined ? { handlerNodeId: resolvedNodeId } : {}),
+        ...(handlerName !== undefined ? { handlerName } : {}),
+        allowFileFallback: false,
+      });
+    }
   }
   return definitions;
 }
