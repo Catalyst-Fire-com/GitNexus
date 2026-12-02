@@ -7,6 +7,7 @@ import {
   type SemanticModel,
 } from '../../src/core/ingestion/model/semantic-model.js';
 import {
+  extractReturnTypeName,
   methodToTypeArgPosition,
   stripNullable,
 } from '../../src/core/ingestion/type-extractors/shared.js';
@@ -3381,6 +3382,17 @@ def process():
     it('resolves DurableObjectNamespace .get/.getByName to the first type argument', () => {
       expect(methodToTypeArgPosition('get', 'DurableObjectNamespace')).toBe('last');
       expect(methodToTypeArgPosition('getByName', 'DurableObjectNamespace')).toBe('last');
+    });
+
+    it('unwraps Cloudflare RPC, TS utility, union, and intersection return-type strings in extractReturnTypeName', () => {
+      expect(extractReturnTypeName('DurableObjectStub<Vault> | null')).toBe('Vault');
+      expect(extractReturnTypeName('Promise<DurableObjectStub<import("./chat").ChatAgent>>')).toBe(
+        'ChatAgent',
+      );
+      expect(extractReturnTypeName('Service<ChatToolsEntrypoint>')).toBe('ChatToolsEntrypoint');
+      expect(extractReturnTypeName("Pick<Vault, 'a' | 'b'> | null")).toBe('Vault');
+      expect(extractReturnTypeName('Fetcher & ChatToolsRpc')).toBe('ChatToolsRpc');
+      expect(extractReturnTypeName('Foo & Bar')).toBeUndefined();
     });
   });
 

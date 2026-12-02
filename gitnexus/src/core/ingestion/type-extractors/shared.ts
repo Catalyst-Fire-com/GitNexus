@@ -874,6 +874,23 @@ function extractFirstTypeArg(args: string): string {
   return args.trim();
 }
 
+function splitTopLevel(text: string, sep: string): string[] {
+  const parts: string[] = [];
+  let depth = 0;
+  let start = 0;
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if (ch === '<' || ch === '(' || ch === '{' || ch === '[') depth++;
+    else if ((ch === '>' || ch === ')' || ch === '}' || ch === ']') && depth > 0) depth--;
+    else if (ch === sep && depth === 0) {
+      parts.push(text.slice(start, i).trim());
+      start = i + 1;
+    }
+  }
+  parts.push(text.slice(start).trim());
+  return parts;
+}
+
 const MAX_RETURN_TYPE_INPUT_LENGTH = 2048;
 const MAX_RETURN_TYPE_LENGTH = 512;
 
@@ -889,23 +906,41 @@ export const extractReturnTypeName = (raw: string, depth = 0): string | undefine
   // Strip nullable suffix: User?
   text = text.replace(/\?$/, '');
 
-  // Handle union types: "User | null" → "User"
-  if (text.includes('|')) {
-    const parts = text
-      .split('|')
-      .map((p) => p.trim())
-      .filter(
-        (p) => p !== 'null' && p !== 'undefined' && p !== 'void' && p !== 'None' && p !== 'nil',
-      );
+  // Handle top-level union types: "User | null" or "Pick<Vault, 'a' | 'b'> | null" → unwrap nullable
+  const unionParts = splitTopLevel(text, '|');
+  if (unionParts.length > 1) {
+    const parts = unionParts.filter(
+      (p) =>
+        p !== '' &&
+        p !== 'null' &&
+        p !== 'undefined' &&
+        p !== 'void' &&
+        p !== 'None' &&
+        p !== 'nil',
+    );
     if (parts.length === 1) text = parts[0];
     else return undefined; // genuine union — too complex
   }
 
-  // Handle generics: Promise<User> → unwrap if wrapper, else take base
+  // Handle top-level intersection types: "Fetcher & ChatToolsRpc" → "ChatToolsRpc"
+  const intersectionParts = splitTopLevel(text, '&');
+  if (intersectionParts.length > 1) {
+    const candidates: string[] = [];
+    for (const part of intersectionParts) {
+      if (!part || part.startsWith('{')) continue;
+      const candidate = extractReturnTypeName(part, depth + 1);
+      if (!candidate || AMBIENT_INTERSECTION_MIXINS.has(candidate)) continue;
+      candidates.push(candidate);
+    }
+    if (candidates.length === 1) return candidates[0];
+    return undefined;
+  }
+
+  // Handle generics: Promise<User> / Pick<Vault, ...> / DurableObjectStub<Vault> → unwrap if wrapper, else take base
   const genericMatch = text.match(/^(\w+)\s*<(.+)>$/);
   if (genericMatch) {
     const [, base, args] = genericMatch;
-    if (WRAPPER_GENERICS.has(base)) {
+    if (WRAPPER_GENERICS.has(base) || TRANSPARENT_RECEIVER_WRAPPERS.has(base)) {
       // Take the first non-lifetime type argument, using bracket-balanced splitting
       // so that nested generics like Result<User, Error> are not split at the inner
       // comma. Lifetime parameters (Rust 'a, '_) are skipped.
@@ -916,9 +951,9 @@ export const extractReturnTypeName = (raw: string, depth = 0): string | undefine
     return PRIMITIVE_TYPES.has(base.toLowerCase()) ? undefined : base;
   }
 
-  // Bare wrapper type without generic argument (e.g. Task, Promise, Option)
+  // Bare wrapper type without generic argument (e.g. Task, Promise, Option, DurableObjectStub)
   // should not produce a binding — these are meaningless without a type parameter
-  if (WRAPPER_GENERICS.has(text)) return undefined;
+  if (WRAPPER_GENERICS.has(text) || TRANSPARENT_RECEIVER_WRAPPERS.has(text)) return undefined;
 
   // Handle qualified names: models.User → User, Models::User → User, \App\Models\User → User
   if (text.includes('::') || text.includes('.') || text.includes('\\')) {
