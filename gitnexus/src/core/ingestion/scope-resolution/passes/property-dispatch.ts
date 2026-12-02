@@ -61,10 +61,12 @@ import {
   findAllCallableBindingCandidatesInScope,
   findClassBindingInScope,
   findOwnedMember,
+  findReceiverTypeBinding,
   isNamespaceNameShadowed,
   isOwnerNameShadowedBySomethingElse,
   lookupBindingsAt,
   lookupNameClaim,
+  resolveClassBindingForName,
 } from '../scope/walkers.js';
 import {
   collectNamespaceTargets,
@@ -180,6 +182,181 @@ const BUILTIN_PROTOTYPE_METHOD_NAMES: ReadonlySet<string> = new Set([
   'pipeTo',
   'pipeThrough',
 ]);
+
+/**
+ * Ambient Web, JS standard library, and Cloudflare Workers runtime type names.
+ * When a call receiver (or any hop along a typed chain such as `env.DB.prepare()`,
+ * `env.BUCKET.put()`, `host.ctx.storage.kv.put()`, `reader.read()`) resolves to
+ * one of these external runtime types (not shadowed by a workspace declaration),
+ * Sweep 2 must not synthesize false `property-dispatch` edges to same-named
+ * local object-literal properties.
+ */
+const EXTERNAL_RUNTIME_TYPE_NAMES: ReadonlySet<string> = new Set([
+  // Cloudflare Workers runtime types
+  'D1Database',
+  'D1PreparedStatement',
+  'D1Result',
+  'R2Bucket',
+  'R2Object',
+  'R2ObjectBody',
+  'R2MultipartUpload',
+  'KVNamespace',
+  'DurableObjectState',
+  'DurableObjectStorage',
+  'DurableObjectNamespace',
+  'SyncKvStorage',
+  'SqlStorage',
+  'SqlStorageCursor',
+  'Fetcher',
+  'Queue',
+  'MessageBatch',
+  'Ai',
+  'VectorizeIndex',
+  'AnalyticsEngineDataset',
+  'Hyperdrive',
+  'ExecutionContext',
+  'ScheduledController',
+  'WebSocketPair',
+  'Workflow',
+  'WorkflowInstance',
+  'RateLimit',
+  // Web / Fetch / Streams / Crypto / Standard JS ambient types
+  'Response',
+  'Request',
+  'Headers',
+  'URL',
+  'URLSearchParams',
+  'ReadableStream',
+  'ReadableStreamDefaultReader',
+  'ReadableStreamBYOBReader',
+  'WritableStream',
+  'WritableStreamDefaultWriter',
+  'TransformStream',
+  'WebSocket',
+  'SubtleCrypto',
+  'Crypto',
+  'TextEncoder',
+  'TextDecoder',
+  'AbortController',
+  'AbortSignal',
+  'FormData',
+  'Blob',
+  'File',
+  'RegExp',
+  'Date',
+  'Map',
+  'Set',
+  'WeakMap',
+  'WeakSet',
+  'Promise',
+  'Array',
+  'ReadonlyArray',
+  'Uint8Array',
+  'Int32Array',
+  'ArrayBuffer',
+  'SharedArrayBuffer',
+  'DataView',
+  'Error',
+  'Console',
+]);
+
+const NULLISH_BRANCHES = new Set(['null', 'undefined', 'void', 'never']);
+
+function stripOuterParens(s: string): string {
+  let out = s.trim();
+  while (out.startsWith('(') && out.endsWith(')')) {
+    out = out.slice(1, -1).trim();
+  }
+  return out;
+}
+
+function isExternalRuntimeType(rawType: string, scopes: ScopeResolutionIndexes): boolean {
+  const cleaned = stripOuterParens(rawType);
+  if (!cleaned) return false;
+  const parts = cleaned
+    .split('|')
+    .map((p) =>
+      stripOuterParens(p)
+        .replace(/<.*$/u, '')
+        .replace(/(?:\[\]|\?)+$/gu, '')
+        .trim(),
+    )
+    .filter((p) => p.length > 0 && !NULLISH_BRANCHES.has(p));
+  if (parts.length === 0) return false;
+  return parts.every(
+    (head) => EXTERNAL_RUNTIME_TYPE_NAMES.has(head) && !scopes.qualifiedNames.has(head),
+  );
+}
+
+function splitReceiverChain(receiver: string): string[] {
+  return receiver
+    .split('.')
+    .map((s) =>
+      s
+        .replace(/^\(+/u, '')
+        .replace(/\([^)]*\).*$/u, '')
+        .replace(/[?!)[\]]+$/gu, '')
+        .trim(),
+    )
+    .filter((s) => /^[A-Za-z_$][\w$]*$/u.test(s));
+}
+
+function receiverReachesExternalRuntimeType(
+  receiver: string,
+  site: ReferenceSite,
+  scopes: ScopeResolutionIndexes,
+  model: SemanticModel,
+  graph: KnowledgeGraph,
+  nodeLookup: GraphNodeLookup,
+): boolean {
+  const segs = splitReceiverChain(receiver);
+  if (segs.length === 0) return false;
+  const rootBinding = findReceiverTypeBinding(site.inScope, segs[0], scopes, {
+    position: site.atRange,
+    purpose: 'value',
+  });
+  if (rootBinding === undefined) return false;
+  if (isExternalRuntimeType(rootBinding.rawName, scopes)) return true;
+
+  let curType = rootBinding.rawName;
+  let curScope = rootBinding.declaredAtScope;
+  for (let i = 1; i < segs.length; i++) {
+    const branches = stripOuterParens(curType)
+      .split('&')
+      .map((b) => stripOuterParens(b))
+      .filter(Boolean);
+    let nextType: string | undefined;
+    let nextScope = curScope;
+    for (const branch of branches) {
+      const pickMatch =
+        /^(?:[A-Za-z_$][\w$.]*\.)?(?:Pick|Omit|Partial|Required|Readonly)<([^,>]+)/u.exec(branch);
+      const ownerName = pickMatch ? pickMatch[1].trim() : branch;
+      const ownerDef = resolveClassBindingForName(curScope, ownerName, scopes);
+      if (ownerDef === undefined) continue;
+      for (const fd of model.fields.lookupAllByOwner(ownerDef.nodeId, segs[i])) {
+        const fdGraphId = resolveDefGraphId(fd.filePath, fd, nodeLookup);
+        const props = fdGraphId !== undefined ? graph.getNode(fdGraphId)?.properties : undefined;
+        const dt =
+          typeof props?.declaredType === 'string'
+            ? props.declaredType
+            : typeof props?.type === 'string'
+              ? props.type
+              : undefined;
+        if (dt && dt.trim().length > 0) {
+          nextType = dt.trim();
+          nextScope = scopes.moduleScopes.get(fd.filePath) ?? curScope;
+          break;
+        }
+      }
+      if (nextType !== undefined) break;
+    }
+    if (nextType === undefined) return false;
+    if (isExternalRuntimeType(nextType, scopes)) return true;
+    curType = nextType;
+    curScope = nextScope;
+  }
+  return false;
+}
 
 /**
  * Resolve a `value-ref` site to the callable it names.
@@ -613,6 +790,12 @@ export function emitPropertyDispatchCalls(
             continue;
           }
           if (claim.bindings.length === 0 && claim.imports.some((imp) => imp.targetFile === null)) {
+            continue;
+          }
+          if (
+            receiver !== undefined &&
+            receiverReachesExternalRuntimeType(receiver, site, scopes, model, graph, nodeLookup)
+          ) {
             continue;
           }
         }

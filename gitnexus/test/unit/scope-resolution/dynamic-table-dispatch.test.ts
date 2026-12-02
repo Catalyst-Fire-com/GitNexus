@@ -95,12 +95,18 @@ export function shapeFindTreeCard(): void {}
 export function localOptional(): void {}
 export function localAt(): void {}
 export function localJson(): void {}
+export function localPrepare(): void {}
+export function localPut(): void {}
+export function localRead(): void {}
 
 export const FIND_SHAPERS = {
   tree: shapeFindTreeCard,
   optional: localOptional,
   at: localAt,
   json: localJson,
+  prepare: localPrepare,
+  put: localPut,
+  read: localRead,
 };
 `,
       'src/vault.ts': `
@@ -110,9 +116,20 @@ export class Vault {
   }
 }
 `,
+      'src/env.ts': `
+export interface Env {
+  DB: D1Database;
+  BUCKET: R2Bucket;
+}
+
+export interface Host {
+  ctx: DurableObjectState;
+}
+`,
       'src/caller.ts': `
 import { z } from 'zod';
 import { Vault } from './vault.js';
+import type { Env, Host } from './env.js';
 
 export function useVault(vault: Vault): string {
   return vault.tree();
@@ -127,6 +144,23 @@ export function useBuiltinsAndExternal(arr: string[], res: Response): unknown {
   const a = arr.at(0);
   const j = res.json();
   return { s, a, j };
+}
+
+export function useCloudflareRuntime(
+  env: Env,
+  host: Host,
+  db: D1Database,
+  reader: ReadableStreamDefaultReader<Uint8Array>,
+): void {
+  env.DB.prepare('SELECT 1');
+  env.BUCKET.put('k', 'v');
+  db.prepare('SELECT 2');
+  reader.read();
+  host.ctx.storage.kv.put('k', 'v');
+}
+
+export function useUntypedPrepare(untypedObj: any): void {
+  untypedObj.prepare();
 }
 `,
     });
@@ -153,5 +187,20 @@ export function useBuiltinsAndExternal(arr: string[], res: Response): unknown {
       (c) => c.source === 'useBuiltinsAndExternal' && c.rel.reason === 'property-dispatch',
     );
     expect(propEdges).toEqual([]);
+  });
+
+  it('suppresses false property-dispatch edges on Cloudflare Workers and Web stream runtime chains while preserving untyped dispatch', () => {
+    const cfEdges = calls.filter(
+      (c) => c.source === 'useCloudflareRuntime' && c.rel.reason === 'property-dispatch',
+    );
+    expect(cfEdges).toEqual([]);
+
+    const untypedEdges = calls.filter(
+      (c) =>
+        c.source === 'useUntypedPrepare' &&
+        c.target === 'localPrepare' &&
+        c.rel.reason === 'property-dispatch',
+    );
+    expect(untypedEdges.length).toBe(1);
   });
 });
