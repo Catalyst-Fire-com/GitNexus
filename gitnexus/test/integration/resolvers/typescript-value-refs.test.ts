@@ -394,10 +394,48 @@ export function runShadowed(): void {
     expect(workerCalls).toEqual([]);
   });
 
-  it('keeps shadowed local receivers eligible for property-dispatch', () => {
+  it('keeps shadowed local receivers eligible for property-dispatch on domain keys', () => {
     const shadowedCalls = edgesFrom(getRelationships(result, 'CALLS'), 'src/worker.ts').filter(
       (c) => c.source === 'runShadowed' && c.rel.reason === DISPATCH_REASON,
     );
     expect(shadowedCalls.map((c) => c.target)).toEqual(['allUsers']);
   });
+
+  it('skips property-dispatch CALLS on built-in prototype method names such as push, call, get, and then', async () => {
+    const protoDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gn-ts-proto-dispatch-'));
+    try {
+      writeFixtureRepo(protoDir, {
+        'src/registry.ts': `
+export function registeredPush(): void {}
+export function registeredCall(): void {}
+export function registeredGet(): void {}
+export function registeredThen(): void {}
+export function registeredDomainHook(): void {}
+export const hookTable = {
+  push: registeredPush,
+  call: registeredCall,
+  get: registeredGet,
+  then: registeredThen,
+  domainHook: registeredDomainHook,
+};
+`,
+        'src/caller.ts': `
+export function invokeThings(arr: unknown[], fn: () => void, bag: Record<string, () => void>): void {
+  arr.push(1);
+  fn.call(null);
+  bag.get();
+  Promise.resolve().then(() => {});
+  bag.domainHook();
+}
+`,
+      });
+      const protoResult = await runPipelineFromRepo(protoDir, () => {}, {});
+      const dispatchTargets = edgesFrom(getRelationships(protoResult, 'CALLS'), 'src/caller.ts')
+        .filter((c) => c.source === 'invokeThings' && c.rel.reason === DISPATCH_REASON)
+        .map((c) => c.target);
+      expect(dispatchTargets).toEqual(['registeredDomainHook']);
+    } finally {
+      fs.rmSync(protoDir, { recursive: true, force: true });
+    }
+  }, 120000);
 });

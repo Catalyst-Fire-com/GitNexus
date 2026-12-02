@@ -21,7 +21,11 @@ import { processProcesses } from '../../src/core/ingestion/process-processor.js'
 import { buildCommunityProjection } from '../../src/core/ingestion/community-processor.js';
 import { createKnowledgeGraph } from '../../src/core/graph/graph.js';
 import type { KnowledgeGraph } from '../../src/core/graph/types.js';
-import { GLOBAL_NAME_FALLBACK_REASON } from '../../src/core/graph/edge-reasons.js';
+import {
+  GLOBAL_NAME_FALLBACK_REASON,
+  PROPERTY_DISPATCH_REASON,
+  isHeuristicEdgeReason,
+} from '../../src/core/graph/edge-reasons.js';
 
 const addFunction = (graph: KnowledgeGraph, name: string, filePath: string): string => {
   const id = `func:${name}`;
@@ -70,6 +74,13 @@ describe('process tracing excludes name-guessed CALLS edges', () => {
 
   it('traces NO flow when the identical chain is a unique-name guess', async () => {
     const result = await processProcesses(chainGraph(GLOBAL_NAME_FALLBACK_REASON), []);
+    expect(result.processes).toHaveLength(0);
+    expect(result.steps).toHaveLength(0);
+  });
+
+  it('traces NO flow when the identical chain is a property-dispatch guess', async () => {
+    expect(isHeuristicEdgeReason(PROPERTY_DISPATCH_REASON)).toBe(true);
+    const result = await processProcesses(chainGraph(PROPERTY_DISPATCH_REASON), []);
     expect(result.processes).toHaveLength(0);
     expect(result.steps).toHaveLength(0);
   });

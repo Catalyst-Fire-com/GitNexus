@@ -25,14 +25,21 @@
 import { GLOBAL_NAME_FALLBACK_REASON } from 'gitnexus-shared';
 export { GLOBAL_NAME_FALLBACK_REASON };
 
+/** Synthesized field-based dispatch edge (`x.<key>()` -> `{ <key>: fn }`). */
+export const PROPERTY_DISPATCH_REASON = 'property-dispatch';
+
 /**
  * Reasons excluded from process tracing and large-graph community detection.
  *
  * Both walks exist to describe how the program actually flows. Seeding a flow
- * from a unique-name guess produces a confident-looking trace through code that
- * may never call each other, which is worse than a shorter honest trace.
+ * from a unique-name guess or ungrounded property-name collision produces a
+ * confident-looking trace through code that may never call each other, which
+ * is worse than a shorter honest trace.
  */
-const HEURISTIC_EDGE_REASONS: ReadonlySet<string> = new Set([GLOBAL_NAME_FALLBACK_REASON]);
+const HEURISTIC_EDGE_REASONS: ReadonlySet<string> = new Set([
+  GLOBAL_NAME_FALLBACK_REASON,
+  PROPERTY_DISPATCH_REASON,
+]);
 
 /** True when this edge's target was guessed by name rather than resolved. */
 export const isHeuristicEdgeReason = (reason: string): boolean =>

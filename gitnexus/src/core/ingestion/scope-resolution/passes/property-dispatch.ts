@@ -69,6 +69,7 @@ import {
   type NamespaceTargetOptions,
 } from '../scope/namespace-targets.js';
 import { VALUE_REF_EDGE_REASON } from '../value-ref-edges.js';
+import { PROPERTY_DISPATCH_REASON } from '../../../graph/edge-reasons.js';
 import type { SemanticModel } from '../../model/semantic-model.js';
 import { CALL_TARGET_TYPES } from '../../model/symbol-table.js';
 import {
@@ -96,6 +97,67 @@ export const MAX_PROPERTY_DISPATCH_FANOUT = (() => {
 
 /** Below the 0.85 resolved baseline; same discount idea as interface-dispatch. */
 export const PROPERTY_DISPATCH_CONFIDENCE = 0.7;
+
+/**
+ * Built-in JS/TS prototype and Object method names that appear constantly on
+ * untyped receivers (`arr.push()`, `fn.call()`, `map.get()`, `promise.then()`).
+ * Synthesizing workspace-wide `property-dispatch` CALLS for these keys stitches
+ * unrelated modules together whenever any object literal happens to share the key.
+ */
+const BUILTIN_PROTOTYPE_METHOD_NAMES: ReadonlySet<string> = new Set([
+  'call',
+  'apply',
+  'bind',
+  'push',
+  'pop',
+  'shift',
+  'unshift',
+  'slice',
+  'splice',
+  'map',
+  'filter',
+  'reduce',
+  'reduceRight',
+  'forEach',
+  'find',
+  'findIndex',
+  'some',
+  'every',
+  'includes',
+  'indexOf',
+  'lastIndexOf',
+  'join',
+  'sort',
+  'concat',
+  'flat',
+  'flatMap',
+  'reverse',
+  'get',
+  'set',
+  'has',
+  'delete',
+  'clear',
+  'add',
+  'keys',
+  'values',
+  'entries',
+  'then',
+  'catch',
+  'finally',
+  'toString',
+  'valueOf',
+  'toJSON',
+  'match',
+  'replace',
+  'replaceAll',
+  'split',
+  'trim',
+  'startsWith',
+  'endsWith',
+  'substring',
+  'toLowerCase',
+  'toUpperCase',
+]);
 
 /**
  * Resolve a `value-ref` site to the callable it names.
@@ -508,6 +570,7 @@ export function emitPropertyDispatchCalls(
         calleeIdSink !== undefined ? { sink: calleeIdSink, filePath: parsed.filePath } : undefined;
       for (const site of parsed.referenceSites) {
         if (site.kind !== 'call' || site.callForm !== 'member') continue;
+        if (BUILTIN_PROTOTYPE_METHOD_NAMES.has(site.name)) continue;
         const receiver = site.explicitReceiver?.name;
         if (
           receiver !== undefined &&
@@ -526,7 +589,7 @@ export function emitPropertyDispatchCalls(
             nodeLookup,
             site,
             def,
-            'property-dispatch',
+            PROPERTY_DISPATCH_REASON,
             seen,
             PROPERTY_DISPATCH_CONFIDENCE,
             false,
