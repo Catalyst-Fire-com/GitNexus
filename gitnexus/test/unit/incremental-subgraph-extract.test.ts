@@ -408,4 +408,17 @@ describe('computeEffectiveWriteSet (Finding 1)', () => {
 
     expect([...input]).toEqual(['/repo/c.ts']);
   });
+
+  it('does not expand across Folder CONTAINS edges to sibling files', () => {
+    const g = createKnowledgeGraph();
+    g.addNode(makeFileNode('folder:af/src', 'af/src', 'Folder'));
+    g.addNode(makeFileNode('file:a', 'af/src/a.ts', 'File'));
+    g.addNode(makeFileNode('file:b', 'af/src/b.ts', 'File'));
+    g.addRelationship(makeRel('c1', 'folder:af/src', 'file:a', 'CONTAINS'));
+    g.addRelationship(makeRel('c2', 'folder:af/src', 'file:b', 'CONTAINS'));
+
+    const effective = computeEffectiveWriteSet(g, new Set(['af/src/a.ts']));
+
+    expect([...effective].sort()).toEqual(['af/src/a.ts']);
+  });
 });

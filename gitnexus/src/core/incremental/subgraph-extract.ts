@@ -141,6 +141,8 @@ export const isGraphWideRelationship = (relationship: GraphRelationship): boolea
 const indexNodeFilePaths = (fullGraph: KnowledgeGraph): Map<string, string> => {
   const idx = new Map<string, string>();
   fullGraph.forEachNode((n: GraphNode) => {
+    // Folder nodes carry directory paths in `filePath`; exclude them so directory CONTAINS traversal cannot expand the write set.
+    if (n.label === 'Folder') return;
     const fp = n.properties?.filePath as string | undefined;
     if (fp) idx.set(n.id, fp);
   });
@@ -203,7 +205,7 @@ export const computeEffectiveWriteSet = (
   const nodeFilePaths = indexNodeFilePaths(fullGraph);
   const expanded = new Set<string>(toWriteSet);
   fullGraph.forEachRelationship((r: GraphRelationship) => {
-    if (isGraphWideRelationship(r)) return;
+    if (isGraphWideRelationship(r) || r.type === 'CONTAINS') return;
     const sourcePath = nodeFilePaths.get(r.sourceId);
     const targetPath = nodeFilePaths.get(r.targetId);
     if (!sourcePath || !targetPath) return; // skip edges to graph-wide nodes
