@@ -900,9 +900,35 @@ export function resolveWorkflowCreateTarget(
   index: WorkspaceResolutionIndex,
   options: ResolveCompoundReceiverOptions,
 ): SymbolDefinition | undefined {
-  const cleanReceiver = receiverName.replace(/\?\./g, '.').replace(/\?+$/, '').trim();
-  const typeRef = resolveReceiverFieldTypeRef(cleanReceiver, inScope, scopes, index, options, 0);
-  const raw = (typeRef?.declaredSpelling ?? typeRef?.rawName)?.trim();
+  const cleanReceiver = receiverName
+    .replace(/\?\./g, '.')
+    .replace(/[?!]+$/g, '')
+    .trim();
+  let typeRef = resolveReceiverFieldTypeRef(cleanReceiver, inScope, scopes, index, options, 0);
+  let raw = (typeRef?.declaredSpelling ?? typeRef?.rawName)?.trim();
+  if (
+    typeRef !== undefined &&
+    raw !== undefined &&
+    !WORKFLOW_BINDING_RE.test(raw) &&
+    (typeRef.rawName.includes('.') || typeRef.declaredSpelling?.includes('.'))
+  ) {
+    const hopPath = (typeRef.rawName.includes('.') ? typeRef.rawName : typeRef.declaredSpelling!)
+      .replace(/\?\./g, '.')
+      .replace(/[?!]+$/g, '')
+      .trim();
+    const followed = resolveReceiverFieldTypeRef(
+      hopPath,
+      typeRef.declaredAtScope,
+      scopes,
+      index,
+      { ...options, lookupPosition: typeRef.lookupPosition },
+      1,
+    );
+    if (followed !== undefined) {
+      typeRef = followed;
+      raw = (followed.declaredSpelling ?? followed.rawName)?.trim();
+    }
+  }
   if (raw === undefined || raw.length === 0) return undefined;
   const workflowText = WORKFLOW_BINDING_RE.test(raw)
     ? raw
@@ -2276,11 +2302,18 @@ export function resolveCompoundReceiverClass(
   // `TypeRef` that was never reduced.
   let currentClass: SymbolDefinition | undefined = headType
     ? classOfDeclaredType(headType, scopes, options)
-    : findClassBindingInScope(inScope, headMemberName, scopes, undefined, {
+    : (findClassBindingInScope(inScope, headMemberName, scopes, undefined, {
         onNameFallback: options.onNameFallback,
         position: options.lookupPosition,
         purpose: 'value',
-      });
+      }) ??
+      (parts.length > 1
+        ? findShapeBindingInScope(inScope, headMemberName, scopes, {
+            onNameFallback: options.onNameFallback,
+            position: options.lookupPosition,
+            purpose: 'type',
+          })
+        : undefined));
   // Whether the walk currently sits on the CLASS ITSELF rather than on a
   // value of that class. Seeded true only when the head resolved straight to
   // a class binding (`Factory.new…`); a head reached through a typeBinding

@@ -16,6 +16,7 @@ interface Binding {
   value?: SyntaxNode;
   type?: SyntaxNode;
   typeOnly?: boolean;
+  importedName?: string;
   immutable?: boolean;
   invalid?: boolean;
 }
@@ -149,18 +150,25 @@ function collectBindings(root: SyntaxNode) {
       const typeOnly = node.children.some((child) => child.type === 'type');
       const clause = node.namedChildren.find((child) => child.type === 'import_clause');
       for (const child of clause?.namedChildren ?? []) {
-        if (child.type === 'identifier') declare(scope, child);
-        else if (child.type === 'namespace_import') {
+        if (child.type === 'identifier') {
+          declare(scope, child, {
+            ...(!sdk && !typeOnly ? { importedName: child.text } : {}),
+            typeOnly,
+          });
+        } else if (child.type === 'namespace_import') {
           const local = child.namedChildren[0];
           if (local) declare(scope, local, { kind: sdk ? 'sdk-namespace' : 'unknown', typeOnly });
         } else if (child.type === 'named_imports') {
           for (const specifier of child.namedChildren) {
             const imported = specifier.childForFieldName('name');
             const local = specifier.childForFieldName('alias') ?? imported;
+            const specTypeOnly =
+              typeOnly || specifier.children.some((part) => part.type === 'type');
             if (local)
               declare(scope, local, {
                 kind: sdk && imported?.text === 'McpServer' ? 'sdk' : 'unknown',
-                typeOnly: typeOnly || specifier.children.some((part) => part.type === 'type'),
+                typeOnly: specTypeOnly,
+                ...(!sdk && !specTypeOnly ? { importedName: imported?.text ?? local.text } : {}),
               });
           }
         }
@@ -368,6 +376,10 @@ function extractHandlerName(node: SyntaxNode): string | undefined {
     node.type === 'function_expression' ||
     node.type === 'method_definition'
   ) {
+    if (node.type === 'function_expression') {
+      const fnName = node.childForFieldName('name');
+      if (fnName?.text) return fnName.text;
+    }
     const expr = unwrapSingleCallExpr(node.childForFieldName('body'));
     if (expr?.type === 'call_expression') {
       const fn = expr.childForFieldName('function');
@@ -470,13 +482,24 @@ export function extractToolDefinitions(
           : args.length > 2
             ? (plainString(args[1]) ?? '')
             : '';
-      const handler = handlerNodeId(args[args.length - 1], callScope, callableBindings);
+      const handlerArg = args[args.length - 1];
+      const handler = handlerNodeId(handlerArg, callScope, callableBindings);
+      let handlerName: string | undefined;
+      if (handler === undefined) {
+        if (handlerArg.type === 'identifier') {
+          const b = lookup(callScope, handlerArg.text);
+          if (b && !b.invalid && b.importedName !== undefined) handlerName = b.importedName;
+        } else {
+          handlerName = extractHandlerName(handlerArg);
+        }
+      }
       definitions.push({
         filePath,
         toolName,
         description,
         lineNumber: call.startPosition.row + 1 + lineOffset,
         ...(handler !== undefined ? { handlerNodeId: handler } : {}),
+        ...(handlerName !== undefined ? { handlerName } : {}),
         allowFileFallback: false,
       });
       continue;

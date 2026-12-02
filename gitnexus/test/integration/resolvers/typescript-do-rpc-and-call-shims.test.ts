@@ -123,6 +123,15 @@ export interface ToolWrapper {
 export function lookupFieldHop(cx: ToolWrapper) {
   return cx.stub.datesAfterChecks();
 }
+export type TypeAliasToolContext = {
+  stub: DurableObjectStub<Vault>;
+};
+export type TreeToolsCtx = {
+  stub: TypeAliasToolContext["stub"];
+};
+export function editPersonHandler(cx: TreeToolsCtx) {
+  return cx.stub.datesAfterChecks();
+}
 export function inlineObjectDestructure(a: { vault: DurableObjectStub<Vault> | null }) {
   const { vault } = a;
   return vault?.returnFacts();
@@ -163,9 +172,16 @@ export async function publishUserTree(this: unknown, x: number) {
 `,
       'src/tools/explore-person.ts': `export const handleExplorePerson = async (x: number) => x;
 `,
-      'src/tools/explore.ts': `import { handleExplorePerson } from "./explore-person";
-export function registerTools(raw: Map<string, unknown>) {
+      'src/tools/explore.ts': `import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import { handleExplorePerson } from "./explore-person";
+import { connectTool } from "./connect-tool";
+export function registerTools(raw: Map<string, unknown>, server: McpServer) {
   raw.set("person", { schema: {}, run: (a: number) => handleExplorePerson(a) });
+  server.registerTool("connect", { description: "Connect" }, connectTool);
+}
+`,
+      'src/tools/connect-tool.ts': `export async function connectTool() {
+  return { ok: true };
 }
 `,
       'src/worker.ts': `import type { Env } from "./env";
@@ -183,6 +199,10 @@ export class Workflow {
     const l = ledgerOf(this.env, doId);
     await l?.forget(["k"]);
     await this.env.OPT_FLOW?.create({ id: "2", params: { id: "2" } });
+  }
+  async sweepLocal() {
+    const sweep = this.env.OPT_FLOW;
+    await sweep!.create({ id: "3", params: { id: "3" } });
   }
 }
 
@@ -269,6 +289,7 @@ export function sendTelemetry(room: string, body: string) {
     expect(hasCall('exploreTool', 'explore', 'vault.ts')).toBe(true);
     expect(hasCall('lookupTool', 'datesAfterChecks', 'vault.ts')).toBe(true);
     expect(hasCall('lookupFieldHop', 'datesAfterChecks', 'vault.ts')).toBe(true);
+    expect(hasCall('editPersonHandler', 'datesAfterChecks', 'vault.ts')).toBe(true);
     expect(hasCall('inlineObjectDestructure', 'returnFacts', 'vault.ts')).toBe(true);
     expect(hasCall('inlineParamDestructure', 'emailFacts', 'vault.ts')).toBe(true);
     expect(hasCall('castReceiver', 'explore', 'vault.ts')).toBe(true);
@@ -285,6 +306,7 @@ export function sendTelemetry(room: string, body: string) {
   it('resolves Cloudflare Workflow .create() -> WorkflowEntrypoint.run()', () => {
     expect(hasCall('handleWorker', 'run', 'fs-sync.ts')).toBe(true);
     expect(hasCall('step', 'run', 'fs-sync.ts')).toBe(true);
+    expect(hasCall('sweepLocal', 'run', 'fs-sync.ts')).toBe(true);
   });
 
   it('resolves dynamic import() namespaces, lazy Promise<typeof import()> loaders, and .call() on dynamic imports', () => {
@@ -293,7 +315,7 @@ export function sendTelemetry(room: string, body: string) {
     expect(hasCall('routeDynamic', 'publishUserTree', 'gen-dyn.ts')).toBe(true);
   });
 
-  it('links raw.set("<tool>", { schema, run }) MCP tool registrations to their handlers via HANDLES_TOOL', () => {
+  it('links raw.set("<tool>", { schema, run }) and registerTool(..., importedHandler) to handlers via HANDLES_TOOL', () => {
     const handlesTool = getRelationships(result, 'HANDLES_TOOL');
     expect(
       handlesTool.some(
@@ -301,6 +323,14 @@ export function sendTelemetry(room: string, body: string) {
           e.source === 'handleExplorePerson' &&
           e.sourceFilePath.includes('explore-person.ts') &&
           e.target === 'person',
+      ),
+    ).toBe(true);
+    expect(
+      handlesTool.some(
+        (e) =>
+          e.source === 'connectTool' &&
+          e.sourceFilePath.includes('connect-tool.ts') &&
+          e.target === 'connect',
       ),
     ).toBe(true);
   });

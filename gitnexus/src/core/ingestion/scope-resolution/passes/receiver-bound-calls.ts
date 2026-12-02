@@ -2248,6 +2248,40 @@ function emitReceiverBoundCallsInPass(
         if (tryEmitDynamicImportTarget(dynTargetFile)) continue;
       }
 
+      const tryEmitWorkflowCreate = (): boolean => {
+        if (site.kind !== 'call' || (memberName !== 'create' && memberName !== 'createBatch')) {
+          return false;
+        }
+        const wfClass = resolveWorkflowCreateTarget(
+          receiverName,
+          site.inScope,
+          scopes,
+          index,
+          fileCompoundOpts,
+        );
+        const runDef =
+          wfClass === undefined ? undefined : findOwnedMember(wfClass.nodeId, 'run', model);
+        if (runDef === undefined) return false;
+        compoundReceiverUnresolved = false;
+        const reason = runDef.filePath !== parsed.filePath ? 'import-resolved' : 'global';
+        recordMember(runDef);
+        const ok = tryEmitEdge(
+          graph,
+          scopes,
+          nodeLookup,
+          site,
+          runDef,
+          reason,
+          seen,
+          0.85,
+          collapse,
+          calleeCapture,
+        );
+        if (ok) emitted++;
+        handledSites.add(siteKey);
+        return true;
+      };
+
       // ── Case 0: compound receiver ────────────────────────────────
       // #2744: remember a compound receiver we could not type. Reported at
       // the end of the site loop, not here — a later case may still resolve
@@ -2385,40 +2419,8 @@ function emitReceiverBoundCallsInPass(
         ) {
           continue;
         }
-        if (
-          currentClass === undefined &&
-          site.kind === 'call' &&
-          (memberName === 'create' || memberName === 'createBatch')
-        ) {
-          const wfClass = resolveWorkflowCreateTarget(
-            receiverName,
-            site.inScope,
-            scopes,
-            index,
-            fileCompoundOpts,
-          );
-          const runDef =
-            wfClass === undefined ? undefined : findOwnedMember(wfClass.nodeId, 'run', model);
-          if (runDef !== undefined) {
-            compoundReceiverUnresolved = false;
-            const reason = runDef.filePath !== parsed.filePath ? 'import-resolved' : 'global';
-            recordMember(runDef);
-            const ok = tryEmitEdge(
-              graph,
-              scopes,
-              nodeLookup,
-              site,
-              runDef,
-              reason,
-              seen,
-              0.85,
-              collapse,
-              calleeCapture,
-            );
-            if (ok) emitted++;
-            handledSites.add(siteKey);
-            continue;
-          }
+        if (currentClass === undefined && tryEmitWorkflowCreate()) {
+          continue;
         }
       }
 
@@ -3195,6 +3197,9 @@ function emitReceiverBoundCallsInPass(
         ) {
           continue;
         }
+        if (ownerDef === undefined && tryEmitWorkflowCreate()) {
+          continue;
+        }
       }
 
       // ── Case 4: simple typeBinding (`u: U`) ──────────────────────
@@ -3310,6 +3315,9 @@ function emitReceiverBoundCallsInPass(
             // Group A, same reasoning as Case 0 above.
             { ...fileCompoundOpts, receiverChain: site.receiverChain },
           );
+        }
+        if (ownerDef === undefined && tryEmitWorkflowCreate()) {
+          continue;
         }
         // A qualified type or type application could not resolve to a visible
         // declaration. Mark the site handled so the fallback reference emitter
