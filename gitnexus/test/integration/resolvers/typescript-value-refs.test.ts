@@ -519,3 +519,68 @@ export function returnImportedFn() {
     expect(propDispatchCalls).toEqual([]);
   });
 });
+
+describe('inline object-literal callables emit object-literal-callable USES edges', () => {
+  let repoDir: string;
+  let result: PipelineResult;
+
+  beforeAll(async () => {
+    repoDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gn-ts-obj-callable-uses-'));
+    writeFixtureRepo(repoDir, {
+      'src/context.ts': `
+export function buildCtx() {
+  const cx = {
+    getManifest: () => 1,
+    runStep: (x: number) => x + 1,
+  };
+  return cx;
+}
+
+export class DocumentView {
+  private readonly treeGraph = {
+    kindOf: (x: string) => x.length,
+  };
+}
+
+export const PLACES = [
+  {
+    key: 'places',
+    sub: [
+      {
+        key: 'where',
+        to: () => '/moves',
+        at: () => false,
+      },
+    ],
+  },
+];
+`,
+    });
+    result = await runPipelineFromRepo(repoDir, () => {}, {});
+  }, 120000);
+
+  afterAll(() => {
+    if (repoDir !== undefined) fs.rmSync(repoDir, { recursive: true, force: true });
+  });
+
+  it('emits USES (object-literal-callable) from function, class, and nested module-level object literals', () => {
+    const usesEdges = edgesFrom(getRelationships(result, 'USES'), 'src/context.ts').filter(
+      (e) => e.rel.reason === 'object-literal-callable',
+    );
+    const buildTargets = usesEdges.filter((e) => e.source === 'buildCtx').map((e) => e.target);
+    expect(buildTargets).toContain('getManifest');
+    expect(buildTargets).toContain('runStep');
+
+    const classTargets = usesEdges.filter((e) => e.source === 'DocumentView').map((e) => e.target);
+    expect(classTargets).toContain('kindOf');
+
+    const fileTargets = usesEdges.filter((e) => e.source === 'context.ts').map((e) => e.target);
+    expect(fileTargets).toContain('to');
+    expect(fileTargets).toContain('at');
+
+    const propDispatchCalls = edgesFrom(getRelationships(result, 'CALLS'), 'src/context.ts').filter(
+      (c) => c.rel.reason === DISPATCH_REASON,
+    );
+    expect(propDispatchCalls).toEqual([]);
+  });
+});

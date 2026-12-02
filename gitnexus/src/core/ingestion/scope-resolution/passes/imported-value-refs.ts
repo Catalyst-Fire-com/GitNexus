@@ -26,8 +26,9 @@ import type { ParsedFile } from 'gitnexus-shared';
 import type { KnowledgeGraph } from '../../../graph/types.js';
 import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
 import type { GraphNodeLookup } from '../graph-bridge/node-lookup.js';
-import { tryEmitEdge } from '../graph-bridge/edges.js';
+import { referenceEdgeKey, tryEmitEdge } from '../graph-bridge/edges.js';
 import { resolveCallerGraphId, resolveDefGraphId } from '../graph-bridge/ids.js';
+import { CALL_TARGET_TYPES } from '../../model/symbol-table.js';
 import { findCallableBindingInScope, findValueBindingInScope } from '../scope/walkers.js';
 import { callableFlowSiteKey } from './callable-value-flow.js';
 import {
@@ -154,6 +155,52 @@ export function emitImportedValueReferences(
           IMPORTED_VALUE_CONFIDENCE,
         )
       ) {
+        emitted++;
+      }
+    }
+
+    for (const scope of parsed.scopes) {
+      let objectScope = scope.kind === 'Object' ? scope : undefined;
+      if (objectScope === undefined && scope.kind === 'Function' && scope.parent !== null) {
+        const parent = indexes.scopeTree.getScope(scope.parent);
+        if (parent?.kind === 'Object') objectScope = parent;
+      }
+      if (objectScope === undefined) continue;
+
+      let ownerScope =
+        objectScope.parent !== null ? indexes.scopeTree.getScope(objectScope.parent) : undefined;
+      while (ownerScope !== undefined && ownerScope.kind === 'Object') {
+        ownerScope =
+          ownerScope.parent !== null ? indexes.scopeTree.getScope(ownerScope.parent) : undefined;
+      }
+      if (ownerScope === undefined) continue;
+
+      for (const def of scope.ownedDefs) {
+        if (!CALL_TARGET_TYPES.has(def.type)) continue;
+        const atRange = def.nameRange ?? def.declarationRange ?? scope.range;
+        const callerGraphId = resolveCallerGraphId(ownerScope.id, indexes, nodeLookup, atRange);
+        const targetGraphId = resolveDefGraphId(def.filePath, def, nodeLookup);
+        if (
+          callerGraphId === undefined ||
+          targetGraphId === undefined ||
+          callerGraphId === targetGraphId
+        ) {
+          continue;
+        }
+        const dedupKey = referenceEdgeKey('USES', callerGraphId, targetGraphId, {
+          kind: 'value-ref',
+          atRange,
+        });
+        if (seen.has(dedupKey)) continue;
+        seen.add(dedupKey);
+        graph.addRelationship({
+          id: `rel:${dedupKey}`,
+          sourceId: callerGraphId,
+          targetId: targetGraphId,
+          type: 'USES',
+          confidence: 0.95,
+          reason: 'object-literal-callable',
+        });
         emitted++;
       }
     }
