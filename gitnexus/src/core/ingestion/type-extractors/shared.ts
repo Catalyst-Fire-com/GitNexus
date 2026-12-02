@@ -111,6 +111,10 @@ const CONTAINER_DESCRIPTORS: ReadonlyMap<string, ContainerDescriptor> = new Map(
   ['set', { arity: 1, keyMethods: NO_KEYS, valueMethods: SINGLE_ELEMENT_METHODS }],
   ['tuple', { arity: 1, keyMethods: NO_KEYS, valueMethods: SINGLE_ELEMENT_METHODS }],
   ['frozenset', { arity: 1, keyMethods: NO_KEYS, valueMethods: SINGLE_ELEMENT_METHODS }],
+  [
+    'DurableObjectNamespace',
+    { arity: 1, keyMethods: NO_KEYS, valueMethods: new Set(['get', 'getByName']) },
+  ],
 ]);
 
 /** Determine which type arg to extract based on container type name and access method.
@@ -204,11 +208,27 @@ const NULLABLE_WRAPPER_TYPES = new Set([
   'Maybe', // Haskell-style, Kotlin Arrow
 ]);
 
+/** TypeScript utility & Cloudflare RPC wrapper types that expose the inner target's members. */
+const TRANSPARENT_RECEIVER_WRAPPERS = new Set([
+  'Pick',
+  'Omit',
+  'Partial',
+  'Required',
+  'Readonly',
+  'DurableObjectStub',
+  'Service',
+  'RpcStub',
+  'Stub',
+]);
+
+/** Generic ambient mixin types ignored when narrowing a TypeScript intersection type. */
+const AMBIENT_INTERSECTION_MIXINS = new Set(['Fetcher', 'Record', 'object']);
+
 /**
  * Extract the simple type name from a type AST node.
  * Handles generic types (e.g., List<User> → List), qualified names
  * (e.g., models.User → User), and nullable types (e.g., User? → User).
- * Returns undefined for complex types (unions, intersections, function types).
+ * Returns undefined for complex types (function types, multi-type unions/intersections).
  */
 export const extractSimpleTypeName = (typeNode: SyntaxNode, depth = 0): string | undefined => {
   if (depth > 50 || typeNode.text.length > 2048) return undefined;
@@ -222,11 +242,12 @@ export const extractSimpleTypeName = (typeNode: SyntaxNode, depth = 0): string |
     return typeNode.text;
   }
 
-  // Qualified/scoped names: take the last segment (e.g., models.User → User, Models::User → User)
+  // Qualified/scoped names: take the last segment (e.g., models.User → User, import("./chat").ChatAgent → ChatAgent)
   if (
     typeNode.type === 'scoped_identifier' ||
     typeNode.type === 'qualified_identifier' ||
     typeNode.type === 'scoped_type_identifier' ||
+    typeNode.type === 'nested_type_identifier' ||
     typeNode.type === 'qualified_name' ||
     typeNode.type === 'qualified_type' ||
     typeNode.type === 'member_expression' ||
@@ -257,7 +278,7 @@ export const extractSimpleTypeName = (typeNode: SyntaxNode, depth = 0): string |
   }
 
   // Generic types: extract the base type (e.g., List<User> → List)
-  // For nullable wrappers (Optional<User>, Option<User>), unwrap to inner type.
+  // For nullable and transparent receiver wrappers (Optional<User>, Pick<Vault, ...>, DurableObjectStub<Vault>), unwrap to inner type.
   if (typeNode.type === 'generic_type' || typeNode.type === 'generic_name') {
     const base =
       typeNode.childForFieldName('name') ??
@@ -265,8 +286,10 @@ export const extractSimpleTypeName = (typeNode: SyntaxNode, depth = 0): string |
       typeNode.firstNamedChild;
     if (!base) return undefined;
     const baseName = extractSimpleTypeName(base, depth + 1);
-    // Unwrap known nullable wrappers: Optional<User> → User, Option<User> → User
-    if (baseName && NULLABLE_WRAPPER_TYPES.has(baseName)) {
+    if (
+      baseName &&
+      (NULLABLE_WRAPPER_TYPES.has(baseName) || TRANSPARENT_RECEIVER_WRAPPERS.has(baseName))
+    ) {
       const args = extractGenericTypeArgs(typeNode);
       if (args.length >= 1) return args[0];
     }
@@ -294,6 +317,21 @@ export const extractSimpleTypeName = (typeNode: SyntaxNode, depth = 0): string |
     // Only unwrap if exactly one meaningful type remains
     if (nonNullTypes.length === 1) {
       return extractSimpleTypeName(nonNullTypes[0], depth + 1);
+    }
+  }
+
+  // Intersection types (TS: Fetcher & ChatToolsRpc → ChatToolsRpc): ignore inline object literals and ambient mixins.
+  if (typeNode.type === 'intersection_type') {
+    const candidates: string[] = [];
+    for (let i = 0; i < typeNode.namedChildCount; i++) {
+      const child = typeNode.namedChild(i);
+      if (!child || child.type === 'object_type') continue;
+      const candidate = extractSimpleTypeName(child, depth + 1);
+      if (!candidate || AMBIENT_INTERSECTION_MIXINS.has(candidate)) continue;
+      candidates.push(candidate);
+    }
+    if (candidates.length === 1) {
+      return candidates[0];
     }
   }
 

@@ -6,7 +6,10 @@ import {
   createSemanticModel,
   type SemanticModel,
 } from '../../src/core/ingestion/model/semantic-model.js';
-import { stripNullable } from '../../src/core/ingestion/type-extractors/shared.js';
+import {
+  methodToTypeArgPosition,
+  stripNullable,
+} from '../../src/core/ingestion/type-extractors/shared.js';
 import Parser from 'tree-sitter';
 import TypeScript from 'tree-sitter-typescript';
 import CSharp from 'tree-sitter-c-sharp/bindings/node/index.js';
@@ -3322,6 +3325,62 @@ def process():
       );
       const typeEnv = buildTypeEnv(tree, SupportedLanguages.Rust);
       expect(flatGet(typeEnv, 'user')).toBe('User');
+    });
+
+    it('unwraps TypeScript utility wrappers (Pick, Omit, Partial, Readonly) to the target type', () => {
+      const tree = parse(
+        `
+        function helper(
+          v: Pick<Vault, 'a' | 'b'>,
+          e: Omit<Env, 'X'>,
+          u: Partial<User>,
+          c: Readonly<Config>
+        ) {}
+      `,
+        TypeScript.typescript,
+      );
+      const typeEnv = buildTypeEnv(tree, SupportedLanguages.TypeScript);
+      expect(flatGet(typeEnv, 'v')).toBe('Vault');
+      expect(flatGet(typeEnv, 'e')).toBe('Env');
+      expect(flatGet(typeEnv, 'u')).toBe('User');
+      expect(flatGet(typeEnv, 'c')).toBe('Config');
+    });
+
+    it('unwraps Cloudflare DurableObjectStub / Service RPC wrappers and nested import types', () => {
+      const tree = parse(
+        `
+        function callRpc(
+          vault: DurableObjectStub<Vault> | null,
+          chat: DurableObjectStub<import("./chat").ChatAgent>,
+          tools: Service<ChatToolsEntrypoint>
+        ) {}
+      `,
+        TypeScript.typescript,
+      );
+      const typeEnv = buildTypeEnv(tree, SupportedLanguages.TypeScript);
+      expect(flatGet(typeEnv, 'vault')).toBe('Vault');
+      expect(flatGet(typeEnv, 'chat')).toBe('ChatAgent');
+      expect(flatGet(typeEnv, 'tools')).toBe('ChatToolsEntrypoint');
+    });
+
+    it('narrows Fetcher & ChatToolsRpc intersections while rejecting multi-type intersections', () => {
+      const tree = parse(
+        `
+        function route(
+          rpc: Fetcher & ChatToolsRpc,
+          ambiguous: Foo & Bar
+        ) {}
+      `,
+        TypeScript.typescript,
+      );
+      const typeEnv = buildTypeEnv(tree, SupportedLanguages.TypeScript);
+      expect(flatGet(typeEnv, 'rpc')).toBe('ChatToolsRpc');
+      expect(flatGet(typeEnv, 'ambiguous')).toBeUndefined();
+    });
+
+    it('resolves DurableObjectNamespace .get/.getByName to the first type argument', () => {
+      expect(methodToTypeArgPosition('get', 'DurableObjectNamespace')).toBe('last');
+      expect(methodToTypeArgPosition('getByName', 'DurableObjectNamespace')).toBe('last');
     });
   });
 
