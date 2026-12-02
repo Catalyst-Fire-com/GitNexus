@@ -719,6 +719,11 @@ ${['function_signature', 'method_signature', 'abstract_method_signature']
   type: (type_annotation
     (generic_type) @type-binding.type)) @type-binding.parameter
 
+(required_parameter
+  pattern: (this) @type-binding.name
+  type: (type_annotation
+    (_) @type-binding.type)) @type-binding.parameter
+
 ;; In a parameter binding the TypeScript grammar names the legal spelling undefined separately.
 (required_parameter
   pattern: [(identifier) (undefined)] @type-binding.name
