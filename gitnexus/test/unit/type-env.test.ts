@@ -2249,6 +2249,28 @@ class ChatAgent {
         expect(flatGet(typeEnv, 'res')).toBe('ToolListResult');
       });
 
+      it('resolves this.env.<BINDING> when env is inherited from AIChatAgent<Env>', () => {
+        const tree = parse(
+          `
+class ChatAgent extends AIChatAgent<Env> {
+  run() {
+    const toolsRpc = this.env.CHAT_TOOLS;
+  }
+}
+`,
+          TypeScript.typescript,
+        );
+        const model = createSemanticModel();
+        model.symbols.add('chat.ts', 'ChatAgent', 'class:ChatAgent', 'Class');
+        model.symbols.add('env.ts', 'Env', 'interface:Env', 'Interface');
+        model.symbols.add('env.ts', 'CHAT_TOOLS', 'prop:Env:CHAT_TOOLS', 'Property', {
+          ownerId: 'interface:Env',
+          declaredType: 'Fetcher & ChatToolsRpc',
+        });
+        const typeEnv = buildTypeEnv(tree, SupportedLanguages.TypeScript, { model });
+        expect(flatGet(typeEnv, 'toolsRpc')).toBe('ChatToolsRpc');
+      });
+
       it('field type resolution stays unresolved when lookupClassByName finds no class', () => {
         const tree = parse(
           `

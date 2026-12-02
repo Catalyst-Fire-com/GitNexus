@@ -76,6 +76,7 @@ import { synthesizeCallableFlowCaptures } from '../../utils/callable-flow-captur
 import { synthesizeCjsModuleExports } from './cjs-module-exports.js';
 import { synthesizeTsLocalImports } from './local-loaders.js';
 import { synthesizeReceiverChainCapture } from '../../utils/receiver-chain-captures.js';
+import { extractCloudflareEnvArgNode } from '../../type-extractors/shared.js';
 import { unwrapTransparentReceiver } from '../../utils/call-analysis.js';
 import {
   deriveDefaultExportHocName,
@@ -1186,6 +1187,8 @@ function synthesizeTsInheritanceReferences(root: SyntaxNode, out: CaptureMatch[]
         // (an identifier; generics live in a sibling `type_arguments`).
         const value = clause.childForFieldName('value') ?? clause.firstNamedChild;
         emitTsInheritanceBase(value, out, 'value');
+        const envArg = extractCloudflareEnvArgNode(clause);
+        if (envArg !== null) emitInheritedCloudflareEnvBinding(node, envArg, out);
       } else if (clause.type === 'implements_clause') {
         // `implements IFoo, IBar<T>` — each base type is a direct named child.
         for (const base of clause.namedChildren) {
@@ -1194,6 +1197,29 @@ function synthesizeTsInheritanceReferences(root: SyntaxNode, out: CaptureMatch[]
       }
     }
   }
+}
+
+/** Synthesize `env: <E>` inside a Cloudflare Workers subclass body when `env` is not explicitly redeclared. */
+function emitInheritedCloudflareEnvBinding(
+  classNode: SyntaxNode,
+  envArg: SyntaxNode,
+  out: CaptureMatch[],
+): void {
+  const body = classNode.childForFieldName('body');
+  if (body === null) return;
+  for (const member of body.namedChildren) {
+    if (
+      member?.type === 'public_field_definition' &&
+      member.childForFieldName('name')?.text === 'env'
+    ) {
+      return;
+    }
+  }
+  out.push({
+    '@type-binding.name': syntheticCapture('@type-binding.name', body, 'env'),
+    '@type-binding.type': syntheticCapture('@type-binding.type', envArg, envArg.text),
+    '@type-binding.annotation': syntheticCapture('@type-binding.annotation', body, envArg.text),
+  });
 }
 
 /** Emit one `@reference.inherits` match for a TS heritage base, normalizing

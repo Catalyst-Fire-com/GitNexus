@@ -972,6 +972,30 @@ export const extractReturnTypeName = (raw: string, depth = 0): string | undefine
   return text;
 };
 
+/** Cloudflare Workers base classes that inject `protected env: E` via their first generic argument. */
+export const CLOUDFLARE_ENV_BASES: ReadonlySet<string> = new Set([
+  'DurableObject',
+  'WorkerEntrypoint',
+  'WorkflowEntrypoint',
+  'Agent',
+  'AIChatAgent',
+]);
+
+/** Return the `<E>` type argument node on a Cloudflare Workers base `extends` clause, if present. */
+export const extractCloudflareEnvArgNode = (extendsClause: SyntaxNode): SyntaxNode | null => {
+  const valueNode = extendsClause.childForFieldName('value') ?? extendsClause.firstNamedChild;
+  if (!valueNode) return null;
+  const baseNameNode =
+    valueNode.type === 'generic_type' ? valueNode.childForFieldName('name') : valueNode;
+  if (!baseNameNode || !CLOUDFLARE_ENV_BASES.has(baseNameNode.text)) return null;
+  const typeArgs =
+    valueNode.type === 'generic_type'
+      ? valueNode.childForFieldName('type_arguments')
+      : (extendsClause.childForFieldName('type_arguments') ?? valueNode.nextNamedSibling);
+  if (typeArgs?.type !== 'type_arguments') return null;
+  return typeArgs.firstNamedChild ?? null;
+};
+
 // extractPropertyDeclaredType removed — all 14 languages register a FieldExtractor
 // via defineLanguage() which is the single source of truth for Property metadata
 // (declaredType, visibility, isStatic, isReadonly).

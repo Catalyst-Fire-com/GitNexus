@@ -496,3 +496,52 @@ describe('foldReceiverChain — C# indexer vs C# containers', () => {
     expect(foldIn(csCtx, '2|items|i')).toMatchObject({ qualifiedName: 'Row', type: 'Class' });
   });
 });
+
+describe('Cloudflare inherited env & RPC intersection resolution', () => {
+  it('resolves this.env.CHAT_TOOLS and local alias toolsRpc through AIChatAgent<Env> + Fetcher & Rpc', () => {
+    const cfSource = `export interface ChatToolsRpc {
+  callTool(name: string): void;
+}
+export interface Env {
+  CHAT_TOOLS?: Fetcher & ChatToolsRpc;
+}
+export class ChatAgent extends AIChatAgent<Env> {
+  run() {
+    const toolsRpc = this.env.CHAT_TOOLS;
+    toolsRpc.callTool('read');
+  }
+}
+`;
+    const cfFixture = buildScopeModel(typescriptScopeResolver, cfSource, 'chat.ts');
+    const model = createSemanticModel();
+    reconcileOwnership([cfFixture.parsed], model);
+    const runScope = cfFixture.parsed.scopes.find(
+      (s) =>
+        s.kind === 'Function' &&
+        cfFixture.scopes.scopeTree.getScope(s.id)?.typeBindings.has('toolsRpc') === true,
+    );
+    expect(runScope).toBeDefined();
+    const opts = {
+      lookupOwnedMethods: (owner: string, name: string) =>
+        model.methods.lookupAllByOwner(owner, name),
+      hoistTypeBindingsToModule: true,
+      elementTypeOf: cfFixture.resolver.elementTypeOf,
+    };
+    const resolvedChain = resolveCompoundReceiverClass(
+      'this.env.CHAT_TOOLS',
+      runScope!.id,
+      cfFixture.scopes,
+      cfFixture.index,
+      opts,
+    );
+    expect(resolvedChain).toMatchObject({ qualifiedName: 'ChatToolsRpc', type: 'Interface' });
+    const resolvedAlias = resolveCompoundReceiverClass(
+      'toolsRpc',
+      runScope!.id,
+      cfFixture.scopes,
+      cfFixture.index,
+      opts,
+    );
+    expect(resolvedAlias).toMatchObject({ qualifiedName: 'ChatToolsRpc', type: 'Interface' });
+  });
+});

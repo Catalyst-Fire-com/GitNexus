@@ -444,18 +444,22 @@ function splitTopLevelAmpersands(text: string): string[] {
   return arms;
 }
 
-/** `Pick<Env, "A"> & { extra?: number }` → `Env`. Drops anonymous object-type
- *  literals when all remaining named arms reduce to one concrete type; keeps
- *  multi-type intersections like `A & B` intact. */
+const INTERSECTION_MIXIN_TYPES: ReadonlySet<string> = new Set(['Fetcher', 'Service']);
+
+/** `Pick<Env, "A"> & { extra?: number }` → `Env`, and `Fetcher & Rpc` → `Rpc`.
+ *  Drops anonymous object-type literals and structural Cloudflare transport mixins when
+ *  remaining named arms reduce to one concrete type; keeps multi-type intersections like `A & B`. */
 function stripObjectIntersection(text: string): { rawType: string; unwrappedPath: boolean } {
   const arms = splitTopLevelAmpersands(text);
   if (arms.length <= 1) return { rawType: text, unwrappedPath: false };
   const namedArms = arms.filter((arm) => !(arm.startsWith('{') && arm.endsWith('}')));
   if (namedArms.length === 0) return { rawType: text, unwrappedPath: false };
+  const nonMixinArms = namedArms.filter((arm) => !INTERSECTION_MIXIN_TYPES.has(arm));
+  const effectiveArms = nonMixinArms.length > 0 ? nonMixinArms : namedArms;
 
   let agreed: string | null = null;
   let unwrappedPath = false;
-  for (const arm of namedArms) {
+  for (const arm of effectiveArms) {
     const meta = normalizeBindingTypeWithMeta(arm);
     if (UNINFORMATIVE_TYPES.has(meta.rawType)) return { rawType: text, unwrappedPath: false };
     if (meta.unwrappedPath) unwrappedPath = true;
@@ -486,6 +490,9 @@ const SINGLE_ARG_TRANSPARENT_WRAPPERS = new Set([
   'List',
   'Awaited',
   'DurableObjectStub',
+  'Service',
+  'RpcStub',
+  'Stub',
 ]);
 
 const FIRST_ARG_UTILITY_WRAPPERS = new Set(['Pick', 'Omit', 'Partial', 'Readonly', 'Required']);

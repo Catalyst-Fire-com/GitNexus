@@ -20,6 +20,7 @@ import {
   extractVarName,
   stripNullable,
   extractReturnTypeName,
+  extractCloudflareEnvArgNode,
 } from './type-extractors/shared.js';
 import type { SemanticModel } from './model/index.js';
 import type { NodeLabel } from 'gitnexus-shared';
@@ -626,6 +627,21 @@ const walkParentChain = <T>(
   return undefined;
 };
 
+/** Extract the `<E>` type argument when a class extends a Cloudflare Workers base class. */
+const extractExternalEnvBaseType = (classNode: SyntaxNode): string | undefined => {
+  for (let i = 0; i < classNode.childCount; i++) {
+    const child = classNode.child(i);
+    if (child?.type !== 'class_heritage') continue;
+    for (let j = 0; j < child.childCount; j++) {
+      const clause = child.child(j);
+      if (clause?.type !== 'extends_clause') continue;
+      const argNode = extractCloudflareEnvArgNode(clause);
+      if (argNode) return extractSimpleTypeName(argNode) ?? argNode.text;
+    }
+  }
+  return undefined;
+};
+
 /** Resolve a field's declared type given a receiver variable and field name.
  *  Uses SymbolTable to find the class nodeId for the receiver's type, then
  *  looks up the field via the eagerly-populated fieldByOwner index.
@@ -637,6 +653,7 @@ const resolveFieldType = (
   model?: SemanticModel,
   getClassDefs?: (typeName: string) => ClassDefRef[],
   parentMap?: ReadonlyMap<string, readonly string[]>,
+  classEnvTypes?: ReadonlyMap<string, string>,
 ): string | undefined => {
   if (!model) return undefined;
   const lookup = getClassDefs ?? ((name: string) => lookupClassDefsByName(model, name));
@@ -656,7 +673,9 @@ const resolveFieldType = (
     const f = model.fields.lookupFieldByOwner(nodeId, field);
     return f?.declaredType ? extractReturnTypeName(f.declaredType) : undefined;
   });
-  return inherited;
+  if (inherited) return inherited;
+  if (field === 'env') return classEnvTypes?.get(receiverType);
+  return undefined;
 };
 
 /** Resolve a method's return type given a receiver variable and method name.
@@ -732,6 +751,7 @@ const resolveFixpointBindings = (
   returnTypeLookup: ReturnTypeLookup,
   model?: SemanticModel,
   parentMap?: ReadonlyMap<string, readonly string[]>,
+  classEnvTypes?: ReadonlyMap<string, string>,
 ): void => {
   if (pendingItems.length === 0) return;
   const getClassDefs = createClassDefCache(model);
@@ -766,6 +786,7 @@ const resolveFixpointBindings = (
             model,
             getClassDefs,
             parentMap,
+            classEnvTypes,
           );
           break;
         case 'methodCallResult':
@@ -875,6 +896,7 @@ export const buildTypeEnv = (
   // e.g., `Animal a = new Dog()` → constructorTypeMap.set('func@42\0a', 'Dog')
   const constructorTypeMap = new Map<string, string>();
   const localClassNames = new Set<string>();
+  const classEnvTypes = new Map<string, string>();
   const classNames = createClassNameLookup(localClassNames, model);
   const provider = getProvider(language);
   const config = provider.typeConfig;
@@ -1146,7 +1168,13 @@ export const buildTypeEnv = (
     if (CLASS_CONTAINER_TYPES.has(node.type)) {
       // Most languages use 'name' field; Kotlin uses a type_identifier child instead
       const nameNode = node.childForFieldName('name') ?? findTypeIdentifierChild(node);
-      if (nameNode) localClassNames.add(nameNode.text);
+      if (nameNode) {
+        localClassNames.add(nameNode.text);
+        const envType = extractExternalEnvBaseType(node);
+        if (envType && !classEnvTypes.has(nameNode.text)) {
+          classEnvTypes.set(nameNode.text, envType);
+        }
+      }
     }
 
     // Detect scope boundaries (function/method definitions)
@@ -1273,7 +1301,7 @@ export const buildTypeEnv = (
     seedImportedBindings(env, options.importedBindings);
   }
 
-  resolveFixpointBindings(pendingItems, env, returnTypeLookup, model, parentMap);
+  resolveFixpointBindings(pendingItems, env, returnTypeLookup, model, parentMap, classEnvTypes);
 
   // Post-fixpoint for-loop replay (Phase 10 / ex-9B loop-fixpoint bridge):
   // For-loop nodes whose iterables were unresolved at walk-time may now be
@@ -1300,7 +1328,14 @@ export const buildTypeEnv = (
       return scopeEnv && !scopeEnv.has(item.lhs);
     });
     if (unresolvedBefore.length > 0) {
-      resolveFixpointBindings(unresolvedBefore, env, returnTypeLookup, model);
+      resolveFixpointBindings(
+        unresolvedBefore,
+        env,
+        returnTypeLookup,
+        model,
+        parentMap,
+        classEnvTypes,
+      );
     }
   }
 

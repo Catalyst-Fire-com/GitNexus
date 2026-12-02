@@ -1169,6 +1169,12 @@ ${nullTernaryQuery('typescript')}
     type: (type_annotation
       (lookup_type) @type-binding.type)) @type-binding.annotation)
 
+(interface_body
+  (property_signature
+    name: (property_identifier) @type-binding.name
+    type: (type_annotation
+      (intersection_type) @type-binding.type)) @type-binding.annotation)
+
 (type_alias_declaration
   value: (object_type
     (property_signature
@@ -1196,6 +1202,13 @@ ${nullTernaryQuery('typescript')}
       name: (property_identifier) @type-binding.name
       type: (type_annotation
         (lookup_type) @type-binding.type)) @type-binding.annotation))
+
+(type_alias_declaration
+  value: (object_type
+    (property_signature
+      name: (property_identifier) @type-binding.name
+      type: (type_annotation
+        (intersection_type) @type-binding.type)) @type-binding.annotation))
 
 ;; Type bindings — class field constructor-inferred: \`private p = new Outer()\`.
 ;; The annotation patterns above cover a field that DECLARES its type; a field
