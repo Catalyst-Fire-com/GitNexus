@@ -973,8 +973,9 @@ export const processNextjsFetchRoutes = (
       }
     }
 
-    // Encode multi-fetch count so downstream can set confidence
-    const fetchCount = routeCountByFile.get(edge.filePath) ?? 1;
+    // Encode multi-fetch count (internal route matches + raw fetch() calls) so downstream downgrades confidence
+    const rawFetchCalls = content ? (content.match(/\bfetch\s*\(/g)?.length ?? 0) : 0;
+    const fetchCount = Math.max(routeCountByFile.get(edge.filePath) ?? 1, rawFetchCalls);
     if (fetchCount > 1) {
       reason = `${reason}|fetches:${fetchCount}`;
     }

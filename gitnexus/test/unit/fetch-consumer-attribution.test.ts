@@ -153,6 +153,25 @@ describe('FETCHES consumer attribution (#3644)', () => {
     ]);
   });
 
+  it('marks fetches:>1 when a file combines one matched route with external fetch() calls', () => {
+    const graph = createKnowledgeGraph();
+    addCallable(graph, 'Function:src/client.ts:fetchRepos', 2, 10);
+    const contents = new Map([
+      [
+        FILE,
+        `const a = await fetch('/api/repos');
+         const b = await fetch('https://api.cloudflare.com/deployments');
+         const { deployments } = await b.json();`,
+      ],
+    ]);
+
+    processNextjsFetchRoutes(graph, [site(3)], REPOS, contents);
+
+    expect(reasons(graph)).toEqual([
+      'fetch-url-match|keys:deployments|fetches:2|via:Function:src/client.ts:fetchRepos',
+    ]);
+  });
+
   it('prefers the enclosing callable the parser recorded over the innermost span', () => {
     const graph = createKnowledgeGraph();
     // `const decode = (res) => res.json(); return fetch('/api/repos').then(decode);`
