@@ -18,6 +18,8 @@
  */
 
 import { describe, it, expect, beforeAll } from 'vitest';
+import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { runPipelineFromRepo } from '../../src/core/ingestion/pipeline.js';
 import type { PipelineResult } from '../../src/types/pipeline.js';
@@ -173,5 +175,52 @@ describe('hand-rolled dispatch-guard route ingestion pipeline', () => {
       const events = byName('/api/live/events')[0];
       expect(events?.handlerSymbolId).toMatch(/handle/);
     });
+  });
+
+  describe('prefix routes with ternary, concat, and template fetch() consumers', () => {
+    it('links ternary, concatenation, and template fetch() calls to exact and startsWith routes', async () => {
+      const tmpDir = mkdtempSync(path.join(tmpdir(), 'gn-dispatch-fetch-expr-'));
+      try {
+        mkdirSync(path.join(tmpDir, 'src'), { recursive: true });
+        writeFileSync(
+          path.join(tmpDir, 'src/worker.ts'),
+          `
+export function handleMe() { return Response.json({ ok: true }); }
+export function handlePhotos() { return Response.json({ ok: true }); }
+export function handleDownload() { return Response.json({ ok: true }); }
+export async function routeRequest(request: Request, url: URL) {
+  const pathname = url.pathname;
+  if (pathname === '/api/me') return handleMe();
+  if (pathname.startsWith('/api/photos')) return handlePhotos();
+  if (pathname.startsWith('/download/')) return handleDownload();
+  return new Response(null, { status: 404 });
+}
+`,
+        );
+        writeFileSync(
+          path.join(tmpDir, 'src/reads.ts'),
+          `
+export function loadDashboard(isGpt: boolean, id: string, qs: string) {
+  fetch(isGpt ? '/api/me?via=chatgpt' : '/api/me');
+  fetch('/api/photos' + qs);
+  fetch(\`/download/\${id}\`);
+}
+`,
+        );
+        const exprResult = await runPipelineFromRepo(tmpDir, () => {}, { skipGraphPhases: true });
+        const targets = new Set<string>();
+        for (const rel of exprResult.graph.relationships) {
+          if (rel.type === 'FETCHES' && rel.sourceId.includes('src/reads.ts')) {
+            const node = exprResult.graph.getNode(rel.targetId);
+            if (typeof node?.properties?.name === 'string') targets.add(node.properties.name);
+          }
+        }
+        expect(targets.has('/api/me')).toBe(true);
+        expect(targets.has('/api/photos')).toBe(true);
+        expect(targets.has('/download')).toBe(true);
+      } finally {
+        rmSync(tmpDir, { recursive: true, force: true });
+      }
+    }, 60_000);
   });
 });

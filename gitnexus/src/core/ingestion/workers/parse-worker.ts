@@ -1434,6 +1434,43 @@ const processBatch = (
   return result;
 };
 
+const extractStaticFetchUrlsFromArg = (
+  node: Parser.SyntaxNode | null | undefined,
+  depth = 0,
+): string[] => {
+  if (!node || depth > 8) return [];
+  let cur: Parser.SyntaxNode | null | undefined = node;
+  while (
+    cur &&
+    (cur.type === 'parenthesized_expression' ||
+      cur.type === 'as_expression' ||
+      cur.type === 'satisfies_expression' ||
+      cur.type === 'non_null_expression')
+  ) {
+    cur = cur.namedChildren.find((c) => c.type !== 'comment');
+  }
+  if (!cur) return [];
+  if (cur.type === 'string') {
+    const inner = cur.text.slice(1, -1);
+    return inner.startsWith('/') ? [inner] : [];
+  }
+  if (cur.type === 'template_string') {
+    return [cur.text];
+  }
+  if (cur.type === 'ternary_expression') {
+    return [
+      ...extractStaticFetchUrlsFromArg(cur.childForFieldName('consequence'), depth + 1),
+      ...extractStaticFetchUrlsFromArg(cur.childForFieldName('alternative'), depth + 1),
+    ];
+  }
+  if (cur.type === 'binary_expression' && cur.childForFieldName('operator')?.text === '+') {
+    const left = extractStaticFetchUrlsFromArg(cur.childForFieldName('left'), depth + 1);
+    if (left.length > 0) return left;
+    return extractStaticFetchUrlsFromArg(cur.childForFieldName('right'), depth + 1);
+  }
+  return [];
+};
+
 // HTTP client methods that are ONLY used by clients, not Express route registration.
 // Methods like get/post/put/delete/patch overlap with Express — those are captured by
 // provider route facts as registrations, not consumers. The fetch() global
@@ -2041,12 +2078,37 @@ const processFileGroupFiles = (
         // variable, so the sink signal was absent from 94% of them and
         // sink-terminated flows could effectively never fire.
         const fetchEnclosingId = requestEnclosingId(captureMap['route.fetch']);
-        result.fetchCalls.push({
-          filePath: file.path,
-          fetchURL: urlNode ? urlNode.text : '',
-          lineNumber: captureMap['route.fetch'].startPosition.row + lineOffset,
-          enclosingId: fetchEnclosingId,
-        });
+        const lineNumber = captureMap['route.fetch'].startPosition.row + lineOffset;
+        if (urlNode) {
+          result.fetchCalls.push({
+            filePath: file.path,
+            fetchURL: urlNode.text,
+            lineNumber,
+            enclosingId: fetchEnclosingId,
+          });
+        } else {
+          const firstArg = captureMap['route.fetch']
+            .childForFieldName('arguments')
+            ?.namedChildren.find((c) => c.type !== 'comment');
+          const extractedUrls = [...new Set(extractStaticFetchUrlsFromArg(firstArg))];
+          if (extractedUrls.length > 0) {
+            for (const fetchURL of extractedUrls) {
+              result.fetchCalls.push({
+                filePath: file.path,
+                fetchURL,
+                lineNumber,
+                enclosingId: fetchEnclosingId,
+              });
+            }
+          } else {
+            result.fetchCalls.push({
+              filePath: file.path,
+              fetchURL: '',
+              lineNumber,
+              enclosingId: fetchEnclosingId,
+            });
+          }
+        }
         continue;
       }
 

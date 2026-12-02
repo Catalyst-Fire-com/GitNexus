@@ -219,6 +219,13 @@ describe('routeMatches', () => {
     expect(routeMatches('/api/docs/a/b', '/api/[[...slug]]')).toBe(true);
     expect(routeMatches('/api/proxy/x', '/api/[[...slug]]')).toBe(true);
   });
+
+  it('matches trailing-slash prefix routes from dispatch guards', () => {
+    expect(routeMatches('/api/fs-original/123', '/api/fs-original/')).toBe(true);
+    expect(routeMatches('/api/fs-original', '/api/fs-original/')).toBe(true);
+    expect(routeMatches('/download/[param]', '/download/')).toBe(true);
+    expect(routeMatches('/api/other/123', '/api/fs-original/')).toBe(false);
+  });
 });
 
 // ---------------------------------------------------------------------------

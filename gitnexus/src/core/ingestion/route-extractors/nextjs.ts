@@ -107,6 +107,15 @@ export function routeMatches(fetchURL: string, routeURL: string): boolean {
     });
   }
 
+  // Prefix routes (e.g. dispatch guards like `/download/`, `/api/fs-original/`)
+  if (routeURL.endsWith('/') && routeURL.length > 1) {
+    if (fetchParts.length < routeParts.length) return false;
+    return routeParts.every((part, i) => {
+      if (part.startsWith('[') || fetchParts[i].startsWith('[')) return true;
+      return part === fetchParts[i];
+    });
+  }
+
   if (fetchParts.length !== routeParts.length) return false;
 
   return fetchParts.every((part, i) => {

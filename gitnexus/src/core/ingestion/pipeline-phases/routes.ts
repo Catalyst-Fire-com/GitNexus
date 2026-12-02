@@ -36,7 +36,10 @@ import {
   compiledMatcherMatchesRoute,
 } from '../route-extractors/middleware.js';
 import { matchFetchRouteKeys, processNextjsFetchRoutes } from '../call-processor.js';
-import { reconcileDispatchGuardRoutes } from '../route-extractors/dispatch-guard.js';
+import {
+  DISPATCH_GUARD_SOURCE,
+  reconcileDispatchGuardRoutes,
+} from '../route-extractors/dispatch-guard.js';
 import { DATA_ROUTE_TABLE_SOURCE } from '../route-extractors/data-route-table.js';
 import {
   normalizeExtractedRoutePath,
@@ -986,10 +989,18 @@ export const routesPhase: PipelinePhase<RoutesOutput> = {
     // URL is claimed WITH one anywhere in the repo — the split route-table
     // idiom, which no single file can reconcile. Framework routes are untouched;
     // their verb-less form is a declaration, not a weaker observation.
+    const prefixRouteUrls = new Set<string>();
     for (const dr of reconcileDispatchGuardRoutes(allDecoratorRoutes)) {
       if (isTestFilePath(dr.filePath)) continue;
       if (selectedRoutes && !selectedRoutes.has(dr)) continue;
       const url = normalizeExtractedRoutePath(dr.routePath, dr.prefix ?? null);
+      if (
+        dr.source === DISPATCH_GUARD_SOURCE &&
+        dr.routePath.endsWith('/') &&
+        dr.routePath.length > 1
+      ) {
+        prefixRouteUrls.add(url);
+      }
       const method = normalizeRouteMethod(dr.httpMethod);
       const routeKey = routeNodeKey(method, url);
       // A data-table entry is only a provider route once its static handler has
@@ -1390,6 +1401,12 @@ export const routesPhase: PipelinePhase<RoutesOutput> = {
       const existing = routeUrlToKeys.get(entry.url);
       if (existing) existing.push(routeKey);
       else routeUrlToKeys.set(entry.url, [routeKey]);
+      if (prefixRouteUrls.has(entry.url) && !entry.url.endsWith('/')) {
+        const prefixKey = `${entry.url}/`;
+        const prefixExisting = routeUrlToKeys.get(prefixKey);
+        if (prefixExisting) prefixExisting.push(routeKey);
+        else routeUrlToKeys.set(prefixKey, [routeKey]);
+      }
     }
     if (unprovenCalls.length > 0) {
       markUnverifiedConsumers(ctx.graph, routeUrlToKeys, allFetchCalls, unprovenCalls);
