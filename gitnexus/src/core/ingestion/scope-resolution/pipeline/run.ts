@@ -1810,6 +1810,7 @@ export function runScopeResolution(
         {
           recordResolutionOutcome,
           recordSourceBinding,
+          stableTypeBindings: true,
           selectedCalls,
           onSelectedCall,
           pendingCallReceivers,
@@ -1939,6 +1940,7 @@ export function runScopeResolution(
         siteFiles: replayFiles,
         calleeIdSink: calleeIdAccumulator,
         recordSourceBinding,
+        stableTypeBindings: true,
         recordResolutionOutcome: selectedCalls === undefined ? undefined : recordResolutionOutcome,
         selectedCalls,
         onSelectedCall,

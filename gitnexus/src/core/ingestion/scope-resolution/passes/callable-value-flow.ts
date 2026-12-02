@@ -110,6 +110,19 @@ export interface DeferredIndirectCollection {
 }
 
 /** Position key shared with the existing free/reference skip-set contract. */
+const EMPTY_TARGET_MAP: ReadonlyMap<string, Target> = new Map();
+const EMPTY_ADDRESS_SET: ReadonlySet<string> = new Set();
+
+function hasAnyIndexedFormal(
+  targetIds: ReadonlySet<string>,
+  indexedFormals: (targetId: string) => readonly IndexedFormal[],
+): boolean {
+  for (const id of targetIds) {
+    if (indexedFormals(id).length > 0) return true;
+  }
+  return false;
+}
+
 export function callableFlowSiteKey(
   filePath: string,
   range: { readonly startLine: number; readonly startCol: number },
@@ -408,7 +421,7 @@ export function emitCallableValueFlow(input: EmitCallableValueFlowInput): Callab
   ): { readonly targets: ReadonlyMap<string, Target>; readonly overflow: boolean } => {
     watch('target', key);
     return {
-      targets: targetsByBinding.get(key) ?? new Map(),
+      targets: targetsByBinding.get(key) ?? EMPTY_TARGET_MAP,
       overflow: overflowedTargets.has(key),
     };
   };
@@ -418,7 +431,7 @@ export function emitCallableValueFlow(input: EmitCallableValueFlowInput): Callab
   ): { readonly cells: ReadonlySet<string>; readonly overflow: boolean } => {
     watch('address', key);
     return {
-      cells: addressesByBinding.get(key) ?? new Set(),
+      cells: addressesByBinding.get(key) ?? EMPTY_ADDRESS_SET,
       overflow: overflowedAddresses.has(key),
     };
   };
@@ -682,7 +695,7 @@ export function emitCallableValueFlow(input: EmitCallableValueFlowInput): Callab
         targetIds.add(id);
       }
       for (const id of dynamicCallees.get(callKey)?.keys() ?? []) targetIds.add(id);
-      let hasIndexedFormal = [...targetIds].some((id) => indexedFormals(id).length > 0);
+      let hasIndexedFormal = hasAnyIndexedFormal(targetIds, indexedFormals);
       if (!hasIndexedFormal && site.directCalleeName !== undefined) {
         for (const target of resolveSeedCandidates(
           fact.filePath,
@@ -698,7 +711,7 @@ export function emitCallableValueFlow(input: EmitCallableValueFlowInput): Callab
         )) {
           targetIds.add(target.id);
         }
-        hasIndexedFormal = [...targetIds].some((id) => indexedFormals(id).length > 0);
+        hasIndexedFormal = hasAnyIndexedFormal(targetIds, indexedFormals);
       }
       const history = dynamicTargetHistory.get(callKey);
       const callOverflow =
@@ -1314,6 +1327,7 @@ function resolveSeedCandidates(
       candidates = [...(globalBySimpleName.get(targetName) ?? [])];
     }
   }
+  if (candidates.length === 0) return [];
   candidates = narrowTargetCandidates(dedupeTargets(candidates), expected, graph);
   if (isUnresolvedOverloadSet(candidates)) return [];
   // File-local qualified lookup should not accidentally fan out to same-name

@@ -95,28 +95,59 @@ export const internGraphStrings = (root: unknown, pool: Map<string, string>): un
     if (seen.has(value)) return value;
     seen.add(value);
     if (value instanceof Map) {
+      if (value.size === 0) return value;
+      let keysNeedRebuild = false;
+      for (const [k, v] of value) {
+        if (typeof k === 'string') {
+          const hit = pool.get(k);
+          if (hit === undefined) pool.set(k, k);
+          else if (hit !== k) {
+            keysNeedRebuild = true;
+            break;
+          }
+        } else if (k !== null && typeof k === 'object') {
+          walk(k);
+        }
+        if (typeof v === 'string') {
+          const nv = internString(v, pool);
+          if (nv !== v) value.set(k, nv);
+        } else if (v !== null && typeof v === 'object') {
+          walk(v);
+        }
+      }
+      if (!keysNeedRebuild) return value;
       const entries = [...value];
       value.clear();
       for (const [k, v] of entries) value.set(walk(k), walk(v));
       return value;
     }
     if (value instanceof Set) {
+      if (value.size === 0) return value;
       const entries = [...value];
       value.clear();
       for (const v of entries) value.add(walk(v));
       return value;
     }
     if (Array.isArray(value)) {
-      for (let i = 0; i < value.length; i++) value[i] = walk(value[i]);
+      for (let i = 0; i < value.length; i++) {
+        const item = value[i];
+        if (typeof item === 'string') {
+          const ni = internString(item, pool);
+          if (ni !== item) value[i] = ni;
+        } else if (item !== null && typeof item === 'object') {
+          walk(item);
+        }
+      }
       return value;
     }
     const rec = value as Record<string, unknown>;
-    const keys = Object.keys(rec);
-    for (let i = 0; i < keys.length; i++) {
-      const key = keys[i];
+    for (const key in rec) {
+      if (!Object.prototype.hasOwnProperty.call(rec, key)) continue;
       const child = rec[key];
-      if (typeof child === 'string') rec[key] = internString(child, pool);
-      else if (child !== null && typeof child === 'object') {
+      if (typeof child === 'string') {
+        const nc = internString(child, pool);
+        if (nc !== child) rec[key] = nc;
+      } else if (child !== null && typeof child === 'object') {
         walk(child);
       }
     }

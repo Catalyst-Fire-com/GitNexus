@@ -757,6 +757,61 @@ function filePathMatchesModuleSpec(filePath: string, moduleSpec: string): boolea
   );
 }
 
+/** Lazily indexed workspace module lookup to avoid scanning all files per dynamic-import/workflow site. */
+interface IndexedModuleFiles {
+  readonly byBase: ReadonlyMap<string, readonly string[]>;
+  readonly classesByFile: ReadonlyMap<string, readonly SymbolDefinition[]>;
+}
+
+const moduleFileIndexCache = new WeakMap<WorkspaceResolutionIndex, IndexedModuleFiles>();
+
+function getIndexedModuleFiles(index: WorkspaceResolutionIndex): IndexedModuleFiles {
+  let cached = moduleFileIndexCache.get(index);
+  if (cached !== undefined) return cached;
+  const byBase = new Map<string, string[]>();
+  const classesByFile = new Map<string, SymbolDefinition[]>();
+  const addBase = (key: string, filePath: string): void => {
+    if (key.length === 0) return;
+    let bucket = byBase.get(key);
+    if (bucket === undefined) byBase.set(key, (bucket = []));
+    bucket.push(filePath);
+  };
+  for (const [filePath, modScope] of index.moduleScopeByFile) {
+    const noExt = filePath.replace(/\.[cm]?[jt]sx?$/, '');
+    const slash = noExt.lastIndexOf('/');
+    const base = slash >= 0 ? noExt.slice(slash + 1) : noExt;
+    addBase(base, filePath);
+    if (base === 'index' && slash > 0) {
+      const prevSlash = noExt.lastIndexOf('/', slash - 1);
+      addBase(noExt.slice(prevSlash + 1, slash), filePath);
+    }
+    const localClasses: SymbolDefinition[] = [];
+    for (const refs of modScope.bindings.values()) {
+      for (const ref of refs) {
+        const def = ref.def;
+        if (ref.origin === 'local' && def.filePath === filePath && isClassLike(def.type)) {
+          localClasses.push(def);
+        }
+      }
+    }
+    if (localClasses.length > 0) classesByFile.set(filePath, localClasses);
+  }
+  cached = { byBase, classesByFile };
+  moduleFileIndexCache.set(index, cached);
+  return cached;
+}
+
+function candidateFilesForModuleSpec(
+  moduleSpec: string,
+  index: WorkspaceResolutionIndex,
+): readonly string[] {
+  const normalizedSpec = moduleSpec.replace(/^(?:\.\.?\/)+/, '').replace(/\.[cm]?[jt]sx?$/, '');
+  if (normalizedSpec.length === 0) return [];
+  const slash = normalizedSpec.lastIndexOf('/');
+  const tail = slash >= 0 ? normalizedSpec.slice(slash + 1) : normalizedSpec;
+  return getIndexedModuleFiles(index).byBase.get(tail) ?? [];
+}
+
 /** Resolve a relative `moduleSpec` (e.g. `./mcp-barrel` or `../fs`) against `fromFilePath`. */
 function resolveModuleSpecToFile(
   fromFilePath: string,
@@ -783,7 +838,7 @@ function resolveModuleSpecToFile(
     }
   }
   const matches: string[] = [];
-  for (const filePath of index.moduleScopeByFile.keys()) {
+  for (const filePath of candidateFilesForModuleSpec(moduleSpec, index)) {
     if (filePathMatchesModuleSpec(filePath, moduleSpec)) matches.push(filePath);
   }
   return matches.length === 1 ? matches[0] : undefined;
@@ -807,6 +862,7 @@ export function resolveDynamicImportModuleFile(
   scopes: ScopeResolutionIndexes,
   index: WorkspaceResolutionIndex,
   options: ResolveCompoundReceiverOptions,
+  preloadedTypeRef?: TypeRef | null,
 ): string | undefined {
   let expr = stripBalancedOuterParens(receiverName.trim());
   while (expr.startsWith('await ')) {
@@ -849,9 +905,12 @@ export function resolveDynamicImportModuleFile(
   }
   // Shape C: bare local bound to `await import("./mod")`
   if (/^[A-Za-z_$][\w$]*$/.test(expr)) {
-    const tb = findReceiverTypeBinding(inScope, expr, scopes, {
-      position: options.lookupPosition,
-    });
+    const tb =
+      preloadedTypeRef !== undefined
+        ? (preloadedTypeRef ?? undefined)
+        : findReceiverTypeBinding(inScope, expr, scopes, {
+            position: options.lookupPosition,
+          });
     const spec = extractInlineImportModuleSpec(tb?.declaredSpelling ?? tb?.rawName);
     if (spec !== undefined) {
       return resolveModuleSpecToFile(callerFilePath, spec, index);
@@ -942,17 +1001,12 @@ export function resolveWorkflowCreateTarget(
   const moduleSpec = importMatch?.[2];
   if (moduleSpec === undefined) return undefined;
   const matches = new Map<string, SymbolDefinition>();
-  for (const [filePath, modScope] of index.moduleScopeByFile) {
+  const classesByFile = getIndexedModuleFiles(index).classesByFile;
+  for (const filePath of candidateFilesForModuleSpec(moduleSpec, index)) {
     if (!filePathMatchesModuleSpec(filePath, moduleSpec)) continue;
-    for (const refs of modScope.bindings.values()) {
-      for (const ref of refs) {
-        const def = ref.def;
-        if (ref.origin !== 'local' || def.filePath !== filePath || !isClassLike(def.type)) {
-          continue;
-        }
-        const runMethods = options.lookupOwnedMethods?.(def.nodeId, 'run') ?? [];
-        if (runMethods.length > 0) matches.set(def.nodeId, def);
-      }
+    for (const def of classesByFile.get(filePath) ?? []) {
+      const runMethods = options.lookupOwnedMethods?.(def.nodeId, 'run') ?? [];
+      if (runMethods.length > 0) matches.set(def.nodeId, def);
     }
   }
   return matches.size === 1 ? matches.values().next().value : undefined;
@@ -1734,10 +1788,10 @@ export function resolveCompoundReceiverClass(
   const text = receiverText.trim();
   if (text.length === 0) return undefined;
   if (options.namespaceTargetsAt !== undefined) {
-    options = {
-      ...options,
-      namespaceTargets: options.namespaceTargetsAt(inScope, options.lookupPosition),
-    };
+    const ns = options.namespaceTargetsAt(inScope, options.lookupPosition);
+    if (ns !== options.namespaceTargets) {
+      options = { ...options, namespaceTargets: ns };
+    }
   }
   const fieldFallback = options.fieldFallback ?? true;
 

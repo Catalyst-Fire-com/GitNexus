@@ -707,15 +707,20 @@ export function emitReceiverBoundCalls(
       model,
       options,
     );
-  // Either callback may change lookup indexes between receiver sites.
-  return options.onSelectedCall === undefined && options.recordSourceBinding === undefined
-    ? withCachedNameLookups(scopes, run)
-    : run();
+  // Either callback may change lookup indexes between receiver sites unless the
+  // orchestrator certifies that `onSelectedCall` only replaces `scope.typeBindings`
+  // without mutating bindings or existing `TypeRef` instances.
+  const allowStableCaches =
+    options.recordSourceBinding === undefined &&
+    (options.stableTypeBindings === true || options.onSelectedCall === undefined);
+  return allowStableCaches ? withCachedNameLookups(scopes, run) : run();
 }
 
 interface ReceiverBoundOptions {
   /** Value definitions excluded from published ACCESSES edges by the graph bridge. */
   readonly functionLocalValueDefIds?: ReadonlySet<string>;
+  /** True when `onSelectedCall` only updates `scope.typeBindings` with fresh `TypeRef`s. */
+  readonly stableTypeBindings?: boolean;
   /** Only these files have call sites to revisit. Declarations from all files remain visible. */
   readonly siteFiles?: readonly ParsedFile[];
   /** Stable pass identity for provider indexes shared with return propagation. */
@@ -1080,7 +1085,8 @@ function emitReceiverBoundCallsInPass(
           return def === 'ambiguous' ? undefined : def;
         });
   const stableTypeBindings =
-    options.onSelectedCall === undefined && options.recordSourceBinding === undefined;
+    options.recordSourceBinding === undefined &&
+    (options.stableTypeBindings === true || options.onSelectedCall === undefined);
   // Case 4 reads each simple binding at its declaration position. Its lookup
   // omits the compound fold's decoration stripper, so it has its own answers.
   const simpleTypeOwners = stableTypeBindings
@@ -2642,21 +2648,31 @@ function emitReceiverBoundCallsInPass(
         );
         if (cursor !== undefined && 'files' in cursor) targetFiles = cursor.files;
       }
+      let fetchedSimpleTypeRef = false;
+      let cachedSimpleTypeRef: TypeRef | undefined;
       if (
         targetFiles === undefined &&
         (site.kind === 'call' || site.kind === 'read') &&
+        receiverName !== 'this' &&
         !receiverName.includes('.') &&
         !receiverName.includes('(')
       ) {
-        const dynTargetFile = resolveDynamicImportModuleFile(
-          receiverName,
-          site.inScope,
-          parsed.filePath,
-          scopes,
-          index,
-          fileCompoundOpts,
-        );
-        if (tryEmitDynamicImportTarget(dynTargetFile)) continue;
+        cachedSimpleTypeRef = findReceiverTypeBinding(site.inScope, receiverName, scopes, {
+          position: site.atRange,
+        });
+        fetchedSimpleTypeRef = true;
+        if (cachedSimpleTypeRef !== undefined) {
+          const dynTargetFile = resolveDynamicImportModuleFile(
+            receiverName,
+            site.inScope,
+            parsed.filePath,
+            scopes,
+            index,
+            fileCompoundOpts,
+            cachedSimpleTypeRef,
+          );
+          if (tryEmitDynamicImportTarget(dynTargetFile)) continue;
+        }
       }
       if (targetFiles !== undefined && provider.resolveQualifiedReceiverMember === undefined) {
         targetFiles = targetFiles.filter((file) =>
@@ -3020,9 +3036,11 @@ function emitReceiverBoundCallsInPass(
       }
 
       // ── Case 3: dotted typeBinding (`u: models.User`) ────────────
-      const typeRef = findReceiverTypeBinding(site.inScope, receiverName, scopes, {
-        position: site.atRange,
-      });
+      const typeRef = fetchedSimpleTypeRef
+        ? cachedSimpleTypeRef
+        : findReceiverTypeBinding(site.inScope, receiverName, scopes, {
+            position: site.atRange,
+          });
       if (typeRef !== undefined && typeRef.rawName.includes('.')) {
         sourceBindingGrounded = true;
         const [nsName, ...classNameParts] = typeRef.rawName.split('.');
