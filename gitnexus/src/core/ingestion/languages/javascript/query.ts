@@ -785,6 +785,11 @@ ${nullTernaryQuery('javascript')}
     object: (_) @reference.receiver
     index: ${literalPropertyKeyQuery} @reference.name @literal.key)) @reference.call.member
 
+(call_expression
+  function: (subscript_expression
+    object: (identifier) @reference.receiver
+    index: (_) @reference.dynamic-index)) @reference.call.member
+
 ;; Awaited member call: await svc.m<T>(...)
 (call_expression
   function: (await_expression
@@ -871,6 +876,12 @@ ${nullTernaryQuery('javascript')}
 
 (binary_expression
   right: (identifier) @reference.name @reference.read.identifier)
+
+(member_expression
+  object: (identifier) @reference.name @reference.read.identifier)
+
+(subscript_expression
+  object: (identifier) @reference.name @reference.read.identifier)
 
 ;; Destructured PARAMETER keys (R2-1c). \`function exit({ exitMinAtrMult = 0 })\`
 ;; reads that property off whatever the caller passes, exactly as

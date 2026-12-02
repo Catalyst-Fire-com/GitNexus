@@ -63,6 +63,11 @@ interface FileInvoke {
   readonly site: CallableFlowInvokeSite;
 }
 
+interface FileArgument {
+  readonly filePath: string;
+  readonly site: Extract<CallableFlowSite, { kind: 'argument' }>;
+}
+
 export interface CallableValueFlowWarning {
   readonly language: string;
   readonly context: string;
@@ -218,6 +223,7 @@ function flowCellOperand(site: CallableFlowSite): CallableFlowOperand | undefine
 export function emitCallableValueFlow(input: EmitCallableValueFlowInput): CallableValueFlowResult {
   const facts: FileFact[] = [];
   const invokes: FileInvoke[] = [];
+  const argumentFacts: FileArgument[] = [];
   const canonicalInvokeKeys =
     input.deferredIndirectSites ?? collectDeferredIndirectSites(input.parsedFiles, input.scopes);
   let unmatchedInvokes = 0;
@@ -229,12 +235,17 @@ export function emitCallableValueFlow(input: EmitCallableValueFlowInput): Callab
         else unmatchedInvokes++;
       } else {
         facts.push({ filePath: parsed.filePath, site });
+        if (site.kind === 'argument') {
+          argumentFacts.push({ filePath: parsed.filePath, site });
+        }
       }
     }
   }
-  // Facts propagate values only to the fixed set of canonical invokes. If it
-  // is empty, building whole-workspace callable indexes cannot emit an edge.
-  if (invokes.length === 0) {
+  const isEcma = input.language === 'typescript' || input.language === 'javascript';
+  // Facts propagate values only to the fixed set of canonical invokes (plus
+  // uninvoked callback-argument sites for JS/TS). If both are empty, skip
+  // whole-workspace callable index construction.
+  if (invokes.length === 0 && (!isEcma || argumentFacts.length === 0)) {
     return { emitted: 0, resolvedInvokes: 0, ambiguousInvokes: 0, unmatchedInvokes, iterations: 0 };
   }
 
@@ -791,6 +802,7 @@ export function emitCallableValueFlow(input: EmitCallableValueFlowInput): Callab
   let resolvedInvokes = 0;
   let ambiguousInvokes = 0;
   const seen = new Set<string>();
+  const invokedTargetDefIds = new Set<string>();
   for (const invoke of invokes) {
     const key = callableFlowSiteKey(invoke.filePath, invoke.site.callSite);
     if (dynamicOverflow.has(key)) {
@@ -802,6 +814,7 @@ export function emitCallableValueFlow(input: EmitCallableValueFlowInput): Callab
     resolvedInvokes++;
     const confidence = targets.size === 1 ? 0.8 : 0.7;
     for (const target of targets.values()) {
+      invokedTargetDefIds.add(target.def.nodeId);
       if (
         tryEmitEdgeWithExplicitTargetId(
           input.graph,
@@ -817,6 +830,45 @@ export function emitCallableValueFlow(input: EmitCallableValueFlowInput): Callab
         )
       ) {
         emitted++;
+      }
+    }
+  }
+
+  if (isEcma) {
+    for (const fact of argumentFacts) {
+      const resolved = operandTargets(fact.filePath, fact.site.source);
+      if (
+        resolved.overflow ||
+        resolved.targets.size === 0 ||
+        resolved.targets.size > MAX_CALLABLE_VALUE_TARGETS
+      ) {
+        continue;
+      }
+      const callerId = resolveCallerGraphId(
+        fact.site.source.inScope,
+        input.scopes,
+        input.nodeLookup,
+        fact.site.callSite,
+      );
+      if (callerId === undefined) continue;
+      for (const target of resolved.targets.values()) {
+        if (target.id === callerId || invokedTargetDefIds.has(target.def.nodeId)) continue;
+        if (
+          tryEmitEdgeWithExplicitTargetId(
+            input.graph,
+            input.scopes,
+            input.nodeLookup,
+            { inScope: fact.site.source.inScope, atRange: fact.site.callSite, kind: 'call' },
+            target.id,
+            'callback-argument',
+            seen,
+            0.75,
+            input.collapseByCallerTarget === true,
+            { sink: input.calleeIds, filePath: fact.filePath },
+          )
+        ) {
+          emitted++;
+        }
       }
     }
   }

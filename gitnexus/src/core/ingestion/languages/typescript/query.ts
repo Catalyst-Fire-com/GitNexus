@@ -1458,6 +1458,12 @@ ${nullTernaryQuery('typescript')}
   object: (_) @reference.receiver
   index: ${literalPropertyKeyQuery} @reference.name @reference.literal-key) @reference.read.member
 
+;; Dynamic lookup-table subscript calls: tbl[expr](...)
+(call_expression
+  function: (subscript_expression
+    object: (identifier) @reference.receiver
+    index: (_) @reference.dynamic-index)) @reference.call.member
+
 ;; References — value position (#2437): a function identifier assigned as an
 ;; object-literal property value (\`{ emitScopeCaptures: emitCppScopeCaptures }\`)
 ;; or shorthand (\`{ emitHook }\`). Resolution keeps only callable targets
@@ -1505,6 +1511,12 @@ ${nullTernaryQuery('typescript')}
 
 (binary_expression
   right: (identifier) @reference.name @reference.read.identifier)
+
+(member_expression
+  object: (identifier) @reference.name @reference.read.identifier)
+
+(subscript_expression
+  object: (identifier) @reference.name @reference.read.identifier)
 
 ;; References — TYPE POSITION (R2-2). An annotation naming a declared type is
 ;; the only thing that makes that type's declaration reachable from the code

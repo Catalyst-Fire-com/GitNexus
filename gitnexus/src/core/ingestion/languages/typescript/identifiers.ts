@@ -90,3 +90,8 @@ export function literalMethodName(node: SyntaxNode | null, filePath?: string): s
   }
   return value === undefined ? undefined : String(value);
 }
+
+/** True when a subscript index is a static literal already handled by `literalPropertyKeyQuery`. */
+export function isStaticSubscriptIndex(node: SyntaxNode, filePath?: string): boolean {
+  return literalMethodName(node, filePath) !== undefined;
+}

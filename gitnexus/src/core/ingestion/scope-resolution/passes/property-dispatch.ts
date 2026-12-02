@@ -47,7 +47,12 @@ import type {
 } from 'gitnexus-shared';
 import type { KnowledgeGraph } from '../../../graph/types.js';
 import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
-import { tryEmitEdge, type CalleeIdCaptureCtx } from '../graph-bridge/edges.js';
+import {
+  tryEmitEdge,
+  tryEmitEdgeWithExplicitTargetId,
+  type CalleeIdCaptureCtx,
+} from '../graph-bridge/edges.js';
+import { resolveDefGraphId } from '../graph-bridge/ids.js';
 import type { GraphNodeLookup } from '../graph-bridge/node-lookup.js';
 import type { CalleeIdSink } from '../graph-bridge/callee-id-sink.js';
 import {
@@ -521,5 +526,62 @@ export function emitPropertyDispatchCalls(
       }
     }
   }
+
+  // Sweep 3 — dynamic lookup-table subscript calls: tbl[expr](...) where `tbl`
+  // owns callable HAS_METHOD members (e.g. object literals `{ kind: fn }`).
+  let hasMethodTargetsByOwner: Map<string, string[]> | undefined;
+  for (const parsed of parsedFiles) {
+    const calleeCapture: CalleeIdCaptureCtx | undefined =
+      calleeIdSink !== undefined ? { sink: calleeIdSink, filePath: parsed.filePath } : undefined;
+    for (const site of parsed.referenceSites) {
+      if (site.kind !== 'call' || site.callForm !== 'member' || site.name !== '*') continue;
+      const receiver = site.explicitReceiver?.name;
+      if (receiver === undefined) continue;
+      if (hasMethodTargetsByOwner === undefined) {
+        hasMethodTargetsByOwner = new Map();
+        for (const rel of graph.iterRelationshipsByType('HAS_METHOD')) {
+          const targetNode = graph.getNode(rel.targetId);
+          if (targetNode === undefined || !CALL_TARGET_TYPES.has(targetNode.label)) continue;
+          let list = hasMethodTargetsByOwner.get(rel.sourceId);
+          if (list === undefined) {
+            list = [];
+            hasMethodTargetsByOwner.set(rel.sourceId, list);
+          }
+          list.push(rel.targetId);
+        }
+      }
+      if (hasMethodTargetsByOwner.size === 0) break;
+      const claim = lookupNameClaim(site.inScope, receiver, scopes, {
+        position: site.atRange,
+        purpose: 'value',
+      });
+      const targetIds = new Set<string>();
+      for (const binding of claim.bindings) {
+        const ownerGraphId =
+          resolveDefGraphId(binding.def.filePath, binding.def, nodeLookup) ?? binding.def.nodeId;
+        const members = hasMethodTargetsByOwner.get(ownerGraphId);
+        if (members === undefined) continue;
+        for (const id of members) targetIds.add(id);
+      }
+      if (targetIds.size === 0 || targetIds.size > MAX_PROPERTY_DISPATCH_FANOUT) continue;
+      for (const targetId of targetIds) {
+        const ok = tryEmitEdgeWithExplicitTargetId(
+          graph,
+          scopes,
+          nodeLookup,
+          site,
+          targetId,
+          'dynamic-table-dispatch',
+          seen,
+          PROPERTY_DISPATCH_CONFIDENCE,
+          false,
+          calleeCapture,
+        );
+        if (ok) callsEmitted++;
+      }
+    }
+    if (hasMethodTargetsByOwner !== undefined && hasMethodTargetsByOwner.size === 0) break;
+  }
+
   return { usesEmitted, callsEmitted, skippedKeys, skippedKeyNames };
 }

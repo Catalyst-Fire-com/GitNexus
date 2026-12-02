@@ -1819,6 +1819,7 @@ function emitReceiverBoundCallsInPass(
     for (let i = workQueue === undefined ? firstSite : 0; i < sites.length; i++) {
       const site = sites[i];
       if (!isReceiverSite(site)) continue;
+      if (site.name === '*') continue;
       // Primaries and terminal suppressions are stable across dependency
       // replay. Revisit only consumers whose producer was not known yet.
       if (

@@ -1072,6 +1072,7 @@ export function synthesizeTsLocalImports(
     out.push(match);
   };
   let registrationHandles: Map<number, string> | undefined;
+  const emittedInlineImports = new Set<string>();
   const recordRegistration = (call: SyntaxNode, declaration: SyntaxNode) => {
     const name = declaration.childForFieldName('name');
     if (
@@ -1111,6 +1112,20 @@ export function synthesizeTsLocalImports(
     if (importCall && value === node) continue; // A promise is not a module namespace.
     if (!declaration) {
       if (requireCall) emit(node, sourceNode, source, 'side-effect', scope);
+      else if (importCall && value !== node) {
+        let expr: SyntaxNode = value;
+        while (expr.parent?.type === 'parenthesized_expression') expr = expr.parent;
+        if (
+          expr.parent?.type === 'member_expression' &&
+          expr.parent.childForFieldName('object')?.id === expr.id
+        ) {
+          const dedupKey = `${scope.matchIndex}\0${value.text}\0${source}`;
+          if (!emittedInlineImports.has(dedupKey)) {
+            emittedInlineImports.add(dedupKey);
+            emit(node, sourceNode, source, 'namespace', scope, value);
+          }
+        }
+      }
       continue;
     }
     const name = declaration.node.childForFieldName('name');

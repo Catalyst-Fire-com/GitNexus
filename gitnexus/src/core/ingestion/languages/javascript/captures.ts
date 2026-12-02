@@ -48,7 +48,7 @@ import { splitImportStatement } from '../typescript/import-decomposer.js';
 import { getJsParser, getJsScopeQuery, jsCachedTreeMatchesGrammar } from './query.js';
 import { computeTsArityMetadata } from '../typescript/arity-metadata.js';
 import { synthesizeTsReceiverBinding } from '../typescript/receiver-binding.js';
-import { literalMethodName } from '../typescript/identifiers.js';
+import { isStaticSubscriptIndex, literalMethodName } from '../typescript/identifiers.js';
 import { unboundCallableName } from '../typescript/unbound-callables.js';
 import { isArrayMethodCallbackArrow } from '../typescript/array-callback.js';
 import {
@@ -75,6 +75,7 @@ import { getTreeSitterBufferSize } from '../../constants.js';
 import { parseSourceSafe } from '../../../tree-sitter/safe-parse.js';
 import { synthesizeCallableFlowCaptures } from '../../utils/callable-flow-captures.js';
 import { synthesizeReceiverChainCapture } from '../../utils/receiver-chain-captures.js';
+import { unwrapTransparentReceiver } from '../../utils/call-analysis.js';
 import {
   deriveDefaultExportHocName,
   isBlockedDefaultExportHoc,
@@ -857,6 +858,13 @@ export function emitJsScopeCaptures(
       grouped[tag] = nodeToCapture(tag, c.node);
       groupedNodes[tag] = c.node;
     }
+    const dynamicIndexNode = groupedNodes['@reference.dynamic-index'];
+    if (dynamicIndexNode !== undefined) {
+      if (isStaticSubscriptIndex(dynamicIndexNode, filePath)) continue;
+      delete grouped['@reference.dynamic-index'];
+      delete groupedNodes['@reference.dynamic-index'];
+      grouped['@reference.name'] = syntheticCapture('@reference.name', dynamicIndexNode, '*');
+    }
     const literalKey = groupedNodes['@literal.key'];
     if (literalKey) {
       const key = literalMethodName(literalKey, filePath);
@@ -1119,6 +1127,17 @@ export function emitJsScopeCaptures(
     // instead of re-parsing the receiver's source text. Self-gating: a
     // non-call match, an absent receiver, or a chain with no nameable base
     // all leave `grouped` untouched.
+    const receiverNode = groupedNodes['@reference.receiver'];
+    if (receiverNode !== undefined && receiverNode !== null) {
+      const operand = unwrapTransparentReceiver(receiverNode);
+      if (operand !== receiverNode && grouped['@reference.receiver'] !== undefined) {
+        grouped['@reference.receiver'] = syntheticCapture(
+          '@reference.receiver',
+          receiverNode,
+          operand.text,
+        );
+      }
+    }
     synthesizeReceiverChainCapture(grouped, groupedNodes['@reference.receiver']);
     // `@declaration.is-exported`: a verdict for every declaration the file's
     // export surface can decide (see `ts-js-export-marker.ts`); nothing where

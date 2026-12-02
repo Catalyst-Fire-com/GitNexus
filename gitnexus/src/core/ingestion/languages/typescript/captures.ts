@@ -54,6 +54,7 @@ import { synthesizeTsReceiverBinding } from './receiver-binding.js';
 import {
   canonicalModuleExportName,
   canonicalTypeScriptName,
+  isStaticSubscriptIndex,
   literalMethodName,
   signedNumericLiteral,
 } from './identifiers.js';
@@ -514,6 +515,13 @@ export function emitTsScopeCaptures(
       const tag = '@' + c.name;
       grouped[tag] = nodeToCapture(tag, c.node);
       groupedNodes[tag] = c.node;
+    }
+    const dynamicIndexNode = groupedNodes['@reference.dynamic-index'];
+    if (dynamicIndexNode !== undefined) {
+      if (isStaticSubscriptIndex(dynamicIndexNode, filePath)) continue;
+      delete grouped['@reference.dynamic-index'];
+      delete groupedNodes['@reference.dynamic-index'];
+      grouped['@reference.name'] = syntheticCapture('@reference.name', dynamicIndexNode, '*');
     }
     if (Object.keys(grouped).length === 0 || !classifyMemberAccess(grouped, groupedNodes)) continue;
     const enumeration = groupedNodes['@declaration.enum'];
