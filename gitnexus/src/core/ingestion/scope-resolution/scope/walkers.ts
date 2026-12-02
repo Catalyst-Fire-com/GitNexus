@@ -698,6 +698,46 @@ export function namespaceTypeBindingFor(
   return undefined;
 }
 
+const EMPTY_CLASS_CANDIDATES: readonly SymbolDefinition[] = Object.freeze([]);
+const classLikeCandidatesByBundle = new WeakMap<
+  ScopeResolutionIndexes,
+  Map<string, readonly SymbolDefinition[]>
+>();
+const ambiguousInheritanceMemoByBundle = new WeakMap<
+  ScopeResolutionIndexes,
+  Map<string, SymbolDefinition | undefined>
+>();
+const moduleScopeIdMemoByBundle = new WeakMap<
+  ScopeResolutionIndexes,
+  Map<ScopeId, ScopeId | null>
+>();
+
+function cachedClassLikeCandidates(
+  baseName: string,
+  scopes: ScopeResolutionIndexes,
+): readonly SymbolDefinition[] {
+  let byName = classLikeCandidatesByBundle.get(scopes);
+  if (byName === undefined) {
+    byName = new Map();
+    classLikeCandidatesByBundle.set(scopes, byName);
+  }
+  const hit = byName.get(baseName);
+  if (hit !== undefined) return hit;
+
+  const candidateIds = scopes.qualifiedNames.get(baseName);
+  let candidates: SymbolDefinition[] | undefined;
+  for (const id of candidateIds) {
+    const def = scopes.defs.get(id);
+    if (def !== undefined && isClassLike(def.type)) {
+      candidates ??= [];
+      candidates.push(def);
+    }
+  }
+  const out = candidates ?? EMPTY_CLASS_CANDIDATES;
+  byName.set(baseName, out);
+  return out;
+}
+
 /**
  * Walk the scope chain from `startScope` to its enclosing Module scope id, or
  * `null` if none is found. Used by chain-followers that need the module scope to
@@ -707,17 +747,41 @@ export function moduleScopeIdOf(
   startScope: ScopeId,
   scopes: ScopeResolutionIndexes,
 ): ScopeId | null {
+  let byScope = moduleScopeIdMemoByBundle.get(scopes);
+  if (byScope === undefined) {
+    byScope = new Map();
+    moduleScopeIdMemoByBundle.set(scopes, byScope);
+  }
+  if (byScope.has(startScope)) return byScope.get(startScope)!;
+
   let currentId: ScopeId | null = startScope;
   const visited = new Set<ScopeId>();
+  const chain: ScopeId[] = [];
+  let resolved: ScopeId | null = null;
   while (currentId !== null) {
-    if (visited.has(currentId)) return null;
+    if (byScope.has(currentId)) {
+      resolved = byScope.get(currentId)!;
+      break;
+    }
+    if (visited.has(currentId)) {
+      resolved = null;
+      break;
+    }
     visited.add(currentId);
+    chain.push(currentId);
     const scope = scopes.scopeTree.getScope(currentId);
-    if (scope === undefined) return null;
-    if (scope.kind === 'Module') return currentId;
+    if (scope === undefined) {
+      resolved = null;
+      break;
+    }
+    if (scope.kind === 'Module') {
+      resolved = currentId;
+      break;
+    }
     currentId = scope.parent;
   }
-  return null;
+  for (const id of chain) byScope.set(id, resolved);
+  return resolved;
 }
 
 /**
@@ -1925,13 +1989,7 @@ export function resolveAmbiguousInheritanceBaseViaImports(
   // class qualifiedName IS the simple name (C++, C#, etc.) this is the full
   // candidate set. A single candidate is not "ambiguous" — leave it to the
   // existing single-match fast path (this fallback shouldn't have been called).
-  const candidateIds = scopes.qualifiedNames.get(baseName);
-  if (candidateIds.length < 2) return undefined;
-  const candidates: SymbolDefinition[] = [];
-  for (const id of candidateIds) {
-    const def = scopes.defs.get(id);
-    if (def !== undefined && isClassLike(def.type)) candidates.push(def);
-  }
+  const candidates = cachedClassLikeCandidates(baseName, scopes);
   if (candidates.length < 2) return undefined;
 
   // Collect the exporting files imported by the referencing file's enclosing
@@ -1939,23 +1997,35 @@ export function resolveAmbiguousInheritanceBaseViaImports(
   // module scope is where `#include` / `using` land).
   const moduleScopeId = moduleScopeIdOf(startScope, scopes);
   if (moduleScopeId === null) return undefined;
+
+  let memo = ambiguousInheritanceMemoByBundle.get(scopes);
+  if (memo === undefined) {
+    memo = new Map();
+    ambiguousInheritanceMemoByBundle.set(scopes, memo);
+  }
+  const memoKey = `${moduleScopeId}\0${baseName}`;
+  if (memo.has(memoKey)) return memo.get(memoKey);
+
   // A scope that imports nothing reaches no candidate, so both tiers below
   // come up empty and the name stays refused.
   const imports = scopes.imports;
 
+  let result: SymbolDefinition | undefined;
   // Tier 1 — exact file match (C++ `#include "handler_a.h"`).
   const exact = candidates.filter((c) => imports.reaches(moduleScopeId, c.filePath));
-  if (exact.length === 1) return exact[0];
-  if (exact.length > 1) return undefined; // still ambiguous → refuse
+  if (exact.length === 1) {
+    result = exact[0];
+  } else if (exact.length === 0) {
+    // Tier 2 — same-directory match (C# namespace `using`, where the namespace
+    // import resolves to one representative file in the namespace's directory).
+    const sameDir = candidates.filter((c) =>
+      imports.reachesDirectory(moduleScopeId, importTargetDirectory(c.filePath)),
+    );
+    if (sameDir.length === 1) result = sameDir[0];
+  }
 
-  // Tier 2 — same-directory match (C# namespace `using`, where the namespace
-  // import resolves to one representative file in the namespace's directory).
-  const sameDir = candidates.filter((c) =>
-    imports.reachesDirectory(moduleScopeId, importTargetDirectory(c.filePath)),
-  );
-  if (sameDir.length === 1) return sameDir[0];
-
-  return undefined;
+  memo.set(memoKey, result);
+  return result;
 }
 
 /**

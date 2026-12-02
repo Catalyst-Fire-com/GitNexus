@@ -46,6 +46,10 @@ import { definitionIdPosition } from '../utils/definition-id.js';
 import { cachedCallerChildren, cachedCallerLookupStart } from '../scope/name-lookup-cache.js';
 
 const defGraphIdMemoByLookup = new WeakMap<GraphNodeLookup, Map<string, string | undefined>>();
+const defGraphIdObjMemoByLookup = new WeakMap<
+  GraphNodeLookup,
+  WeakMap<GraphDefinition, string | undefined>
+>();
 
 const isResolveDefGraphIdMemoEnabled = (): boolean => {
   const raw = process.env.GITNEXUS_RESOLVE_DEF_GRAPH_ID_MEMO;
@@ -276,6 +280,30 @@ export function resolveDefGraphId(
   }
   const qn = def.qualifiedName;
   if (qn === undefined || qn.length === 0) return undefined;
+  const defFilePath = (def as { readonly filePath?: string }).filePath;
+  if (defFilePath === filePath && def.nodeId !== undefined) {
+    let objBucket = defGraphIdObjMemoByLookup.get(nodeLookup);
+    if (objBucket === undefined) {
+      objBucket = new WeakMap();
+      defGraphIdObjMemoByLookup.set(nodeLookup, objBucket);
+    }
+    if (objBucket.has(def)) return objBucket.get(def);
+    let bucket = defGraphIdMemoByLookup.get(nodeLookup);
+    if (bucket === undefined) {
+      bucket = new Map();
+      defGraphIdMemoByLookup.set(nodeLookup, bucket);
+    }
+    const key = defGraphIdMemoKey(filePath, def);
+    let resolved: string | undefined;
+    if (bucket.has(key)) {
+      resolved = bucket.get(key);
+    } else {
+      resolved = resolveDefGraphIdUncached(filePath, def, nodeLookup);
+      bucket.set(key, resolved);
+    }
+    objBucket.set(def, resolved);
+    return resolved;
+  }
   let bucket = defGraphIdMemoByLookup.get(nodeLookup);
   if (bucket === undefined) {
     bucket = new Map();

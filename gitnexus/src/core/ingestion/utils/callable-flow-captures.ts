@@ -1449,8 +1449,12 @@ function operandSyntax(
   ) {
     return undefined;
   }
+  const subBase = subscriptBase(node);
+  const isSimpleSubscript = subBase !== null && options.identifierNodeTypes.has(subBase.type);
   const isQualified =
-    id.id !== node.id && hasMultipleIdentifierLeaves(node, options, bindings?.identifierLeavesById);
+    !isSimpleSubscript &&
+    id.id !== node.id &&
+    hasMultipleIdentifierLeaves(node, options, bindings?.identifierLeavesById);
   const valueProducingExpression = /call|invocation|creation|new_expression|composite_literal/.test(
     node.type,
   );
@@ -1461,6 +1465,7 @@ function operandSyntax(
     addressOf,
     ...(isQualified ? { qualifiedName: node.text } : {}),
     directDesignator:
+      isSimpleSubscript ||
       options.identifierNodeTypes.has(node.type) ||
       (!isQualified && singleNameText === id.text) ||
       (isQualified && !valueProducingExpression && !/[([{]/.test(node.text)),

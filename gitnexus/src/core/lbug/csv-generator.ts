@@ -101,7 +101,10 @@ const REL_YIELD_EVERY = 5000;
 // CSV ESCAPE UTILITIES
 // ============================================================================
 
+const NEEDS_SANITIZE_UTF8_RE = /[\r\x00-\x08\x0B\x0C\x0E-\x1F\x7F\uD800-\uDFFF\uFFFE\uFFFF]/;
+
 export const sanitizeUTF8 = (str: string): string => {
+  if (!NEEDS_SANITIZE_UTF8_RE.test(str)) return str;
   return str
     .replace(/\r\n/g, '\n')
     .replace(/\r/g, '\n')
@@ -280,14 +283,19 @@ class FileContentCache {
  */
 export const normalizeFtsText = (text: string): string => text.replace(/[\r\n\t]+/g, ' ');
 
+const IDENT_TOKEN_RE = /[A-Za-z0-9_.-]{3,}/g;
+const SPLITTABLE_TOKEN_RE = /[_.-]|[a-z0-9][A-Z]|[A-Z]{2}[a-z]/;
+
 /** Extract lowercase subwords from compound identifiers (camelCase, snake_case, kebab-case, dotted). */
 export const extractSplitIdentifierTokens = (text: string, maxTokens = 48): string[] => {
   if (!text) return [];
   const out: string[] = [];
   const seen = new Set<string>();
-  const matches = text.match(/[A-Za-z0-9_.-]{3,}/g);
-  if (!matches) return out;
-  for (const tok of matches) {
+  IDENT_TOKEN_RE.lastIndex = 0;
+  let m: RegExpExecArray | null;
+  while ((m = IDENT_TOKEN_RE.exec(text)) !== null) {
+    const tok = m[0];
+    if (!SPLITTABLE_TOKEN_RE.test(tok)) continue;
     const parts = tok
       .replace(/([a-z0-9])([A-Z])/g, '$1 $2')
       .replace(/([A-Z]+)([A-Z][a-z])/g, '$1 $2')

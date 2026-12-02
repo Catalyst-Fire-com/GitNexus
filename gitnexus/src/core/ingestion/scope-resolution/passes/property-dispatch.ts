@@ -40,6 +40,8 @@
 
 import type {
   BindingRef,
+  CallableFlowInvokeSite,
+  CallableFlowOperand,
   ParsedFile,
   ReferenceSite,
   ScopeId,
@@ -604,6 +606,59 @@ export function emitPropertyDispatchCalls(
   // Sweep 3 — dynamic lookup-table subscript calls: tbl[expr](...) where `tbl`
   // owns callable HAS_METHOD members or value-ref entries (`{ kind: fn }`).
   let hasMethodTargetsByOwner: Map<string, string[]> | undefined;
+  const resolveTableTargets = (
+    inScope: ScopeId,
+    receiverName: string,
+    position: { readonly startLine: number; readonly startCol: number },
+  ): Set<string> => {
+    if (hasMethodTargetsByOwner === undefined) {
+      hasMethodTargetsByOwner = new Map();
+      for (const rel of graph.iterRelationshipsByType('HAS_METHOD')) {
+        const targetNode = graph.getNode(rel.targetId);
+        if (targetNode === undefined || !CALL_TARGET_TYPES.has(targetNode.label)) continue;
+        let list = hasMethodTargetsByOwner.get(rel.sourceId);
+        if (list === undefined) {
+          list = [];
+          hasMethodTargetsByOwner.set(rel.sourceId, list);
+        }
+        list.push(rel.targetId);
+      }
+    }
+    const claim = lookupNameClaim(inScope, receiverName, scopes, {
+      position,
+      purpose: 'value',
+    });
+    const targetIds = new Set<string>();
+    for (const binding of claim.bindings) {
+      const ownerGraphId =
+        resolveDefGraphId(binding.def.filePath, binding.def, nodeLookup) ?? binding.def.nodeId;
+      const members = hasMethodTargetsByOwner.get(ownerGraphId);
+      if (members !== undefined) {
+        for (const id of members) targetIds.add(id);
+      }
+      const ownerNode = graph.getNode(ownerGraphId);
+      if (
+        ownerNode !== undefined &&
+        typeof ownerNode.properties.filePath === 'string' &&
+        typeof ownerNode.properties.startLine === 'number' &&
+        typeof ownerNode.properties.endLine === 'number'
+      ) {
+        for (const entry of valueRefsByFile.get(ownerNode.properties.filePath) ?? []) {
+          if (
+            entry.line >= ownerNode.properties.startLine + 1 &&
+            entry.line <= ownerNode.properties.endLine + 1
+          ) {
+            targetIds.add(entry.targetId);
+          }
+        }
+      }
+    }
+    if (targetIds.size === 0 || targetIds.size > MAX_PROPERTY_DISPATCH_FANOUT) {
+      targetIds.clear();
+    }
+    return targetIds;
+  };
+
   for (const parsed of parsedFiles) {
     const calleeCapture: CalleeIdCaptureCtx | undefined =
       calleeIdSink !== undefined ? { sink: calleeIdSink, filePath: parsed.filePath } : undefined;
@@ -611,46 +666,115 @@ export function emitPropertyDispatchCalls(
       if (site.kind !== 'call' || site.callForm !== 'member' || site.name !== '*') continue;
       const receiver = site.explicitReceiver?.name;
       if (receiver === undefined) continue;
-      if (hasMethodTargetsByOwner === undefined) {
-        hasMethodTargetsByOwner = new Map();
-        for (const rel of graph.iterRelationshipsByType('HAS_METHOD')) {
-          const targetNode = graph.getNode(rel.targetId);
-          if (targetNode === undefined || !CALL_TARGET_TYPES.has(targetNode.label)) continue;
-          let list = hasMethodTargetsByOwner.get(rel.sourceId);
-          if (list === undefined) {
-            list = [];
-            hasMethodTargetsByOwner.set(rel.sourceId, list);
+      const targetIds = resolveTableTargets(site.inScope, receiver, site.atRange);
+      if (targetIds.size === 0) continue;
+      for (const targetId of targetIds) {
+        const ok = tryEmitEdgeWithExplicitTargetId(
+          graph,
+          scopes,
+          nodeLookup,
+          site,
+          targetId,
+          'dynamic-table-dispatch',
+          seen,
+          PROPERTY_DISPATCH_CONFIDENCE,
+          false,
+          calleeCapture,
+        );
+        if (ok) callsEmitted++;
+      }
+    }
+  }
+
+  // Sweep 3b — two-step dynamic lookup-table dispatch:
+  // `const h = T[k]; h(...)` (including ternaries and chained local copies).
+  for (const parsed of parsedFiles) {
+    const flowSites = parsed.callableFlowSites;
+    if (flowSites === undefined || flowSites.length === 0) continue;
+    let hasCopy = false;
+    let hasInvoke = false;
+    for (const flowSite of flowSites) {
+      if (flowSite.kind === 'copy') hasCopy = true;
+      else if (flowSite.kind === 'invoke') hasInvoke = true;
+      if (hasCopy && hasInvoke) break;
+    }
+    if (!hasCopy || !hasInvoke) continue;
+
+    const calleeCapture: CalleeIdCaptureCtx | undefined =
+      calleeIdSink !== undefined ? { sink: calleeIdSink, filePath: parsed.filePath } : undefined;
+    const operandKey = (op: CallableFlowOperand, isDestination = false): string => {
+      let position = op.atRange.startLine > 0 ? op.atRange : undefined;
+      if (isDestination && position !== undefined) {
+        const destPos = position;
+        let owner: ScopeId | null = op.inScope;
+        const visitedScopes = new Set<ScopeId>();
+        while (owner !== null && !visitedScopes.has(owner)) {
+          visitedScopes.add(owner);
+          const scope = scopes.scopeTree.getScope(owner);
+          if (scope === undefined) break;
+          const declaration = scope.nameClaims?.find(
+            (claim) =>
+              claim.name === op.name &&
+              (claim.range.startLine < destPos.startLine ||
+                (claim.range.startLine === destPos.startLine &&
+                  claim.range.startCol <= destPos.startCol)) &&
+              (claim.range.endLine > destPos.startLine ||
+                (claim.range.endLine === destPos.startLine &&
+                  claim.range.endCol >= destPos.startCol)),
+          );
+          if (declaration !== undefined) {
+            if (declaration.availableFrom !== undefined) {
+              position = { ...op.atRange, ...declaration.availableFrom };
+            }
+            break;
           }
-          list.push(rel.targetId);
+          owner = scope.lookupPolicy?.parentScope ?? scope.parent;
         }
       }
-      const claim = lookupNameClaim(site.inScope, receiver, scopes, {
-        position: site.atRange,
+      const claim = lookupNameClaim(op.inScope, op.name, scopes, {
+        position,
         purpose: 'value',
       });
-      const targetIds = new Set<string>();
-      for (const binding of claim.bindings) {
-        const ownerGraphId =
-          resolveDefGraphId(binding.def.filePath, binding.def, nodeLookup) ?? binding.def.nodeId;
-        const members = hasMethodTargetsByOwner.get(ownerGraphId);
-        if (members !== undefined) {
-          for (const id of members) targetIds.add(id);
+      if (claim.bindings.length === 1) {
+        return `def:${claim.bindings[0]!.def.nodeId}`;
+      }
+      return `scope:${claim.scope?.id ?? op.inScope}\0${op.name}`;
+    };
+
+    const sourcesByDest = new Map<string, CallableFlowOperand[]>();
+    const invokeSites: CallableFlowInvokeSite[] = [];
+    for (const flowSite of flowSites) {
+      if (flowSite.kind === 'copy') {
+        const destKey = operandKey(flowSite.destination, true);
+        let list = sourcesByDest.get(destKey);
+        if (list === undefined) {
+          list = [];
+          sourcesByDest.set(destKey, list);
         }
-        const ownerNode = graph.getNode(ownerGraphId);
-        if (
-          ownerNode !== undefined &&
-          typeof ownerNode.properties.filePath === 'string' &&
-          typeof ownerNode.properties.startLine === 'number' &&
-          typeof ownerNode.properties.endLine === 'number'
-        ) {
-          for (const entry of valueRefsByFile.get(ownerNode.properties.filePath) ?? []) {
-            if (
-              entry.line >= ownerNode.properties.startLine + 1 &&
-              entry.line <= ownerNode.properties.endLine + 1
-            ) {
-              targetIds.add(entry.targetId);
-            }
+        list.push(flowSite.source);
+      } else if (flowSite.kind === 'invoke') {
+        invokeSites.push(flowSite);
+      }
+    }
+
+    for (const invoke of invokeSites) {
+      const targetIds = new Set<string>();
+      const visited = new Set<string>();
+      const queue: Array<{ key: string; depth: number }> = [
+        { key: operandKey(invoke.callee), depth: 0 },
+      ];
+      while (queue.length > 0) {
+        const { key, depth } = queue.shift()!;
+        if (visited.has(key) || depth >= 4) continue;
+        visited.add(key);
+        const sources = sourcesByDest.get(key);
+        if (sources === undefined) continue;
+        for (const src of sources) {
+          for (const id of resolveTableTargets(src.inScope, src.name, src.atRange)) {
+            targetIds.add(id);
           }
+          const srcKey = operandKey(src);
+          if (!visited.has(srcKey)) queue.push({ key: srcKey, depth: depth + 1 });
         }
       }
       if (targetIds.size === 0 || targetIds.size > MAX_PROPERTY_DISPATCH_FANOUT) continue;
@@ -659,7 +783,7 @@ export function emitPropertyDispatchCalls(
           graph,
           scopes,
           nodeLookup,
-          site,
+          { inScope: invoke.inScope, atRange: invoke.callSite, kind: 'call' },
           targetId,
           'dynamic-table-dispatch',
           seen,
