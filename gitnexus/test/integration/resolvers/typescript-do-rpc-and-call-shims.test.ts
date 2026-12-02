@@ -307,6 +307,10 @@ export function sendTelemetry(room: string, body: string) {
     expect(hasCall('handleWorker', 'run', 'fs-sync.ts')).toBe(true);
     expect(hasCall('step', 'run', 'fs-sync.ts')).toBe(true);
     expect(hasCall('sweepLocal', 'run', 'fs-sync.ts')).toBe(true);
+    const wfReasons = getRelationships(result, 'CALLS')
+      .filter((c) => c.source === 'handleWorker' && c.target === 'run')
+      .map((c) => c.rel.reason);
+    expect(wfReasons).toContain('workflow-dispatch');
   });
 
   it('resolves dynamic import() namespaces, lazy Promise<typeof import()> loaders, and .call() on dynamic imports', () => {

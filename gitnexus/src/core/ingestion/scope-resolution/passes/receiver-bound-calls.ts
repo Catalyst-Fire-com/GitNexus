@@ -2263,7 +2263,7 @@ function emitReceiverBoundCallsInPass(
           wfClass === undefined ? undefined : findOwnedMember(wfClass.nodeId, 'run', model);
         if (runDef === undefined) return false;
         compoundReceiverUnresolved = false;
-        const reason = runDef.filePath !== parsed.filePath ? 'import-resolved' : 'global';
+        const reason = 'workflow-dispatch';
         recordMember(runDef);
         const ok = tryEmitEdge(
           graph,

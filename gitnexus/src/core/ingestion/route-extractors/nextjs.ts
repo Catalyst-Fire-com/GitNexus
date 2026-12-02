@@ -107,9 +107,16 @@ export function routeMatches(fetchURL: string, routeURL: string): boolean {
     });
   }
 
-  // Prefix routes (e.g. dispatch guards like `/download/`, `/api/fs-original/`)
+  // Prefix routes (e.g. dispatch guards like `/download/`, `/api/fs-original/`).
+  // Require a trailing slash or extra path segment on fetchURL so bare `/api/fs-original`
+  // does not spuriously match a `startsWith('/api/fs-original/')` guard.
   if (routeURL.endsWith('/') && routeURL.length > 1) {
-    if (fetchParts.length < routeParts.length) return false;
+    if (
+      fetchParts.length < routeParts.length ||
+      (fetchParts.length === routeParts.length && !fetchURL.endsWith('/'))
+    ) {
+      return false;
+    }
     return routeParts.every((part, i) => {
       if (part.startsWith('[') || fetchParts[i].startsWith('[')) return true;
       return part === fetchParts[i];

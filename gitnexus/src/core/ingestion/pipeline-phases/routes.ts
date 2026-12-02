@@ -989,20 +989,20 @@ export const routesPhase: PipelinePhase<RoutesOutput> = {
     // URL is claimed WITH one anywhere in the repo — the split route-table
     // idiom, which no single file can reconcile. Framework routes are untouched;
     // their verb-less form is a declaration, not a weaker observation.
-    const prefixRouteUrls = new Set<string>();
+    const prefixRouteKeys = new Set<string>();
     for (const dr of reconcileDispatchGuardRoutes(allDecoratorRoutes)) {
       if (isTestFilePath(dr.filePath)) continue;
       if (selectedRoutes && !selectedRoutes.has(dr)) continue;
       const url = normalizeExtractedRoutePath(dr.routePath, dr.prefix ?? null);
+      const method = normalizeRouteMethod(dr.httpMethod);
+      const routeKey = routeNodeKey(method, url);
       if (
         dr.source === DISPATCH_GUARD_SOURCE &&
         dr.routePath.endsWith('/') &&
         dr.routePath.length > 1
       ) {
-        prefixRouteUrls.add(url);
+        prefixRouteKeys.add(routeKey);
       }
-      const method = normalizeRouteMethod(dr.httpMethod);
-      const routeKey = routeNodeKey(method, url);
       // A data-table entry is only a provider route once its static handler has
       // been proven. Other route sources retain their historical fallback.
       if (dr.source === DATA_ROUTE_TABLE_SOURCE && !routeHandlerSymbols.has(routeKey)) continue;
@@ -1401,7 +1401,7 @@ export const routesPhase: PipelinePhase<RoutesOutput> = {
       const existing = routeUrlToKeys.get(entry.url);
       if (existing) existing.push(routeKey);
       else routeUrlToKeys.set(entry.url, [routeKey]);
-      if (prefixRouteUrls.has(entry.url) && !entry.url.endsWith('/')) {
+      if (prefixRouteKeys.has(routeKey) && !entry.url.endsWith('/')) {
         const prefixKey = `${entry.url}/`;
         const prefixExisting = routeUrlToKeys.get(prefixKey);
         if (prefixExisting) prefixExisting.push(routeKey);

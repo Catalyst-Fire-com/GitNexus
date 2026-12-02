@@ -220,9 +220,10 @@ describe('routeMatches', () => {
     expect(routeMatches('/api/proxy/x', '/api/[[...slug]]')).toBe(true);
   });
 
-  it('matches trailing-slash prefix routes from dispatch guards', () => {
+  it('matches trailing-slash prefix routes from dispatch guards without matching bare path', () => {
     expect(routeMatches('/api/fs-original/123', '/api/fs-original/')).toBe(true);
-    expect(routeMatches('/api/fs-original', '/api/fs-original/')).toBe(true);
+    expect(routeMatches('/api/fs-original/', '/api/fs-original/')).toBe(true);
+    expect(routeMatches('/api/fs-original', '/api/fs-original/')).toBe(false);
     expect(routeMatches('/download/[param]', '/download/')).toBe(true);
     expect(routeMatches('/api/other/123', '/api/fs-original/')).toBe(false);
   });
