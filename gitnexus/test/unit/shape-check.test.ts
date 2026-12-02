@@ -100,6 +100,23 @@ describe('extractResponseShapes', () => {
     expect(result.errorKeys).toBeUndefined();
   });
 
+  it('extracts keys from ternary Response.json branches without leaking ResponseInit', () => {
+    const content = `return Response.json(me ? { signed_in: true, status: "free" } : { signed_in: false }, { headers: { 'Cache-Control': 'no-store' } });`;
+    const result = extractResponseShapes(content);
+    expect(result.responseKeys).toEqual(['signed_in', 'status']);
+    expect(result.errorKeys).toBeUndefined();
+  });
+
+  it('extracts response and error keys from new Response(JSON.stringify(...))', () => {
+    const content = `
+      if (!ok) return new Response(JSON.stringify({ ok: false, why: 'bad' }), { status: 400 });
+      return new Response(JSON.stringify({ ok: true, id }), { status: 200 });
+    `;
+    const result = extractResponseShapes(content);
+    expect(result.responseKeys).toEqual(['ok', 'id']);
+    expect(result.errorKeys).toEqual(['ok', 'why']);
+  });
+
   it('extracts shorthand key without trailing whitespace before closing brace', () => {
     const content = `return Response.json({ok});`;
     const result = extractResponseShapes(content);

@@ -56,7 +56,12 @@ export function detectStatusCode(
     }
   }
   const extendedBefore = content.slice(Math.max(0, jsonMatchPos - 300), jsonMatchPos);
-  if (/new\s+Response\s*\(\s*JSON\s*\.stringify\s*$/.test(extendedBefore) && closingBracePos > 0) {
+  const callPrefix = content.slice(jsonMatchPos, Math.min(content.length, jsonMatchPos + 80));
+  if (
+    (/new\s+Response\s*\(\s*JSON\s*\.stringify\s*$/.test(extendedBefore) ||
+      /^new\s+Response\s*\(\s*JSON\s*\.stringify\s*\(/.test(callPrefix)) &&
+    closingBracePos > 0
+  ) {
     const afterStringify = content.slice(closingBracePos + 1, closingBracePos + 200);
     const respStatusMatch = afterStringify.match(/^\s*\)\s*,\s*\{[^}]*status\s*:\s*(\d{3})/);
     if (respStatusMatch) {
@@ -265,19 +270,60 @@ function scanBalancedDelimiter(content: string, openIdx: number, openCh: '(' | '
 }
 
 /**
- * Find the opening `{` of the `targetArgIndex`-th argument in a call starting after `(`,
- * stopping before `)` or any non-object argument at that position (so `Response.json(body, { headers })`
- * does not scan `ResponseInit` options as response body keys).
+ * Find opening `{` index(es) of the `targetArgIndex`-th argument in a call starting after `(`,
+ * stopping before `)` or `,`. Handles direct object literals (`{ ... }`) and ternary branch
+ * objects (`cond ? { ... } : { ... }`) without ever leaking into `ResponseInit` options in
+ * subsequent arguments (e.g. `Response.json(payload, { headers })`).
  */
-function findArgObjectStart(content: string, startIdx: number, targetArgIndex = 0): number {
+function findArgObjectStarts(content: string, startIdx: number, targetArgIndex = 0): number[] {
   let argIndex = 0;
   let i = skipWhitespaceAndComments(content, startIdx);
 
   while (i < content.length) {
     const ch = content[i];
-    if (ch === ')') return -1;
+    if (ch === ')') return [];
     if (argIndex === targetArgIndex) {
-      return ch === '{' ? i : -1;
+      if (ch === '{') return [i];
+      const starts: number[] = [];
+      let sawQuestion = false;
+      while (i < content.length) {
+        const c = content[i];
+        if (c === ')' || c === ',') break;
+        if (c === '"' || c === "'" || c === '`') {
+          i = skipStringOrTemplateLiteral(content, i) + 1;
+          continue;
+        }
+        if (c === '/' && content[i + 1] === '/') {
+          while (i < content.length && content[i] !== '\n') i++;
+          continue;
+        }
+        if (c === '/' && content[i + 1] === '*') {
+          const end = content.indexOf('*/', i + 2);
+          i = end === -1 ? content.length : end + 2;
+          continue;
+        }
+        if (c === '?' || (sawQuestion && c === ':')) {
+          if (c === '?') sawQuestion = true;
+          const afterOp = skipWhitespaceAndComments(content, i + 1);
+          if (content[afterOp] === '{') {
+            starts.push(afterOp);
+            const closeIdx = scanBalancedDelimiter(content, afterOp, '{');
+            if (closeIdx === -1) break;
+            i = closeIdx + 1;
+            continue;
+          }
+          i = afterOp;
+          continue;
+        }
+        if (c === '(' || c === '{' || c === '[') {
+          const closeIdx = scanBalancedDelimiter(content, i, c);
+          if (closeIdx === -1) break;
+          i = closeIdx + 1;
+          continue;
+        }
+        i++;
+      }
+      return starts;
     }
     if (ch === '"' || ch === "'" || ch === '`') {
       i = skipStringOrTemplateLiteral(content, i) + 1;
@@ -294,7 +340,7 @@ function findArgObjectStart(content: string, startIdx: number, targetArgIndex = 
     }
     if (ch === '(' || ch === '{' || ch === '[') {
       const closeIdx = scanBalancedDelimiter(content, i, ch);
-      if (closeIdx === -1) return -1;
+      if (closeIdx === -1) return [];
       i = closeIdx + 1;
       continue;
     }
@@ -305,7 +351,7 @@ function findArgObjectStart(content: string, startIdx: number, targetArgIndex = 
     }
     i++;
   }
-  return -1;
+  return [];
 }
 
 /** Skip a property value or expression until the next top-level `,` or `}`. */
@@ -616,21 +662,23 @@ export function extractResponseShapes(
       const matchPos = match.index;
       const startIdx = matchPos + match[0].length;
       const spec = getSpec(match[1]);
-      const objStart = findArgObjectStart(content, startIdx, spec.bodyArgIndex);
-      if (objStart === -1) continue;
-      const callKeys: string[] = [];
-      const closingBracePos = extractObjectLiteralKeys(content, objStart, callKeys);
-      if (callKeys.length === 0) continue;
-      const status = detectStatusCode(content, matchPos, closingBracePos, spec.statusArgIndex);
-      if (status !== undefined && status >= 400) {
-        errKeys.push(...callKeys);
-      } else {
-        successKeys.push(...callKeys);
+      const objStarts = findArgObjectStarts(content, startIdx, spec.bodyArgIndex);
+      for (const objStart of objStarts) {
+        const callKeys: string[] = [];
+        const closingBracePos = extractObjectLiteralKeys(content, objStart, callKeys);
+        if (callKeys.length === 0) continue;
+        const status = detectStatusCode(content, matchPos, closingBracePos, spec.statusArgIndex);
+        if (status !== undefined && status >= 400) {
+          errKeys.push(...callKeys);
+        } else {
+          successKeys.push(...callKeys);
+        }
       }
     }
   };
 
   collectCalls(/\.json\s*\(/g, () => ({ bodyArgIndex: 0 }));
+  collectCalls(/new\s+Response\s*\(\s*JSON\s*\.\s*stringify\s*\(/g, () => ({ bodyArgIndex: 0 }));
 
   if (jsonHelpers && jsonHelpers.size > 0) {
     const alternation = [...jsonHelpers.keys()].map(escapeShapeRegex).join('|');
