@@ -76,6 +76,19 @@ const NON_DELEGATE_CALLEES = new Set([
   'console',
 ]);
 
+/** Union responseKeys and errorKeys from two shape extracts without dropping partial coverage. */
+export function mergeResponseShapes(
+  a: { responseKeys?: string[]; errorKeys?: string[] },
+  b: { responseKeys?: string[]; errorKeys?: string[] },
+): { responseKeys?: string[]; errorKeys?: string[] } {
+  const responseKeys = [...new Set([...(a.responseKeys ?? []), ...(b.responseKeys ?? [])])];
+  const errorKeys = [...new Set([...(a.errorKeys ?? []), ...(b.errorKeys ?? [])])];
+  return {
+    ...(responseKeys.length > 0 ? { responseKeys } : {}),
+    ...(errorKeys.length > 0 ? { errorKeys } : {}),
+  };
+}
+
 /** Extract direct `return [await] helper(...)` callee names from a route dispatcher branch. */
 export function extractDelegatedCalleeNames(branchText: string): string[] {
   const names: string[] = [];
@@ -1176,8 +1189,7 @@ export const routesPhase: PipelinePhase<RoutesOutput> = {
                 if (branchContent !== undefined) text = branchContent;
               }
             }
-            const initial = text ? extract(text) : {};
-            if (initial.responseKeys?.length || initial.errorKeys?.length) return initial;
+            let merged = text ? extract(text) : {};
 
             if (!handlerPath.endsWith('.php')) {
               if (handlerSymbol && handlerSymbol.id !== sameFileHandler?.id) {
@@ -1186,32 +1198,28 @@ export const routesPhase: PipelinePhase<RoutesOutput> = {
                   ensureContent(symFile);
                   const symText = handlerSymbolContent(linesFor(symFile), handlerSymbol.node);
                   if (symText) {
-                    const symShapes = extractResponseShapes(symText, helpersFor(symFile));
-                    if (symShapes.responseKeys?.length || symShapes.errorKeys?.length) {
-                      return symShapes;
-                    }
+                    merged = mergeResponseShapes(
+                      merged,
+                      extractResponseShapes(symText, helpersFor(symFile)),
+                    );
                   }
                 }
-              }
-              if (sharesScope && !dataRoute && text) {
+              } else if (sharesScope && !dataRoute && text && !merged.responseKeys?.length) {
                 const target = findDelegatedHandler(text, handlerPath);
                 const targetFile = target?.properties.filePath;
                 if (target && typeof targetFile === 'string') {
                   ensureContent(targetFile);
                   const delegateText = handlerSymbolContent(linesFor(targetFile), target);
                   if (delegateText) {
-                    const delegateShapes = extractResponseShapes(
-                      delegateText,
-                      helpersFor(targetFile),
+                    merged = mergeResponseShapes(
+                      merged,
+                      extractResponseShapes(delegateText, helpersFor(targetFile)),
                     );
-                    if (delegateShapes.responseKeys?.length || delegateShapes.errorKeys?.length) {
-                      return delegateShapes;
-                    }
                   }
                 }
               }
             }
-            return initial;
+            return merged;
           });
         const { responseKeys, errorKeys } = handlerPath.endsWith('.php')
           ? shapesFor(phpShapes, extractPHPResponseShapes)

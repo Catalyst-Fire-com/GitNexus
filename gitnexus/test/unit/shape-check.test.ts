@@ -4,7 +4,10 @@ import {
   extractResponseShapes,
 } from '../../src/core/ingestion/route-extractors/response-shapes.js';
 import { extractConsumerAccessedKeys } from '../../src/core/ingestion/call-processor.js';
-import { extractDelegatedCalleeNames } from '../../src/core/ingestion/pipeline-phases/routes.js';
+import {
+  extractDelegatedCalleeNames,
+  mergeResponseShapes,
+} from '../../src/core/ingestion/pipeline-phases/routes.js';
 
 describe('extractResponseShapes', () => {
   it('extracts unquoted keys from .json() call', () => {
@@ -273,5 +276,16 @@ describe('extractDelegatedCalleeNames', () => {
       if (pathname === '/api/kept-audit') return handleKeptAudit(request, env);
     `;
     expect(extractDelegatedCalleeNames(branch)).toEqual(['handleMe', 'handleKeptAudit']);
+  });
+
+  it('unions local error keys with delegated handler response keys cleanly', () => {
+    const merged = mergeResponseShapes(
+      { errorKeys: ['ok', 'why'] },
+      { responseKeys: ['ok', 'data'], errorKeys: ['why', 'trace'] },
+    );
+    expect(merged).toEqual({
+      responseKeys: ['ok', 'data'],
+      errorKeys: ['ok', 'why', 'trace'],
+    });
   });
 });
