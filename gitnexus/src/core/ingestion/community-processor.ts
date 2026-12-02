@@ -936,6 +936,27 @@ const GENERIC_FILE_STEMS: ReadonlySet<string> = new Set([
   'core',
 ]);
 
+/** Dominant camelCase/snake_case identifier prefix when >= 3 named members share >= 40%. */
+const dominantIdentifierPrefix = (
+  memberIds: string[],
+  graph: GraphInstance,
+): string | undefined => {
+  const counts = new Map<string, number>();
+  let total = 0;
+  for (const nodeId of memberIds) {
+    const name: string = graph.getNodeAttribute(nodeId, 'name') || '';
+    if (!name || name.startsWith('fn_') || name.startsWith('fn@')) continue;
+    total++;
+    const match = /^([a-z]{2,4})(?=[A-Z_])/.exec(name);
+    if (match) counts.set(match[1], (counts.get(match[1]) ?? 0) + 1);
+  }
+  if (total === 0 || counts.size === 0) return undefined;
+  const sorted = [...counts.entries()].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]));
+  const [prefix, count] = sorted[0];
+  if (count < 3 || count * 10 < total * 4) return undefined;
+  return prefix;
+};
+
 /** Summarizes a community by its 1-2 most frequent non-generic file stems. */
 const dominantFileStemLabel = (memberIds: string[], graph: GraphInstance): string | undefined => {
   if (memberIds.length === 0) return undefined;
@@ -950,7 +971,11 @@ const dominantFileStemLabel = (memberIds: string[], graph: GraphInstance): strin
   }
   if (stemCounts.size === 0) return undefined;
   const sorted = [...stemCounts.entries()].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]));
-  if (sorted.length === 1 || sorted[0][1] * 2 >= memberIds.length) return sorted[0][0];
+  if (sorted.length === 1 || sorted[0][1] * 2 >= memberIds.length) {
+    const stem = sorted[0][0];
+    const prefix = dominantIdentifierPrefix(memberIds, graph);
+    return prefix ? `${stem}:${prefix}` : stem;
+  }
   return `${sorted[0][0]}+${sorted[1][0]}`;
 };
 
