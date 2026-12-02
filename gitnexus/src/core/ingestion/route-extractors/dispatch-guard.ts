@@ -591,6 +591,21 @@ function unwrapReturnedIdentifier(stmt: SyntaxNode | null, varName: string): boo
   return false;
 }
 
+function returnsIdentifierOrTernaryBranch(expr: SyntaxNode | null, varName: string): boolean {
+  const unwrapped = unparenthesize(expr);
+  if (unwrapped === null) return false;
+  if (unwrapped.type === 'identifier') return unwrapped.text === varName;
+  if (unwrapped.type === 'ternary_expression') {
+    const consequence = unparenthesize(unwrapped.childForFieldName('consequence'));
+    const alternative = unparenthesize(unwrapped.childForFieldName('alternative'));
+    return (
+      (consequence?.type === 'identifier' && consequence.text === varName) ||
+      (alternative?.type === 'identifier' && alternative.text === varName)
+    );
+  }
+  return false;
+}
+
 function unwrapGuardedReturnInit(stmt0: SyntaxNode, stmt1: SyntaxNode): SyntaxNode | null {
   if (stmt0.type !== 'lexical_declaration' && stmt0.type !== 'variable_declaration') return null;
   const declarators = stmt0.namedChildren.filter((c) => c.type === 'variable_declarator');
@@ -598,6 +613,12 @@ function unwrapGuardedReturnInit(stmt0: SyntaxNode, stmt1: SyntaxNode): SyntaxNo
   const nameNode = declarators[0].childForFieldName('name');
   const initExpr = declarators[0].childForFieldName('value') ?? null;
   if (nameNode?.type !== 'identifier' || initExpr === null) return null;
+
+  if (stmt1.type === 'return_statement') {
+    return returnsIdentifierOrTernaryBranch(stmt1.namedChildren[0] ?? null, nameNode.text)
+      ? initExpr
+      : null;
+  }
 
   if (stmt1.type !== 'if_statement' || stmt1.childForFieldName('alternative') !== null) {
     return null;
@@ -619,11 +640,19 @@ function unwrapConsequenceCall(stmt: SyntaxNode | null): UnwrappedConsequenceCal
         cur = children[0];
         continue;
       }
-      if (children.length === 2) {
-        const init = unwrapGuardedReturnInit(children[0], children[1]);
-        if (init !== null) {
-          cur = init;
-          continue;
+      if (children.length >= 2 && children.length <= 4) {
+        const leadingOk = children
+          .slice(0, -2)
+          .every((c) => c.type === 'lexical_declaration' || c.type === 'variable_declaration');
+        if (leadingOk) {
+          const init = unwrapGuardedReturnInit(
+            children[children.length - 2],
+            children[children.length - 1],
+          );
+          if (init !== null) {
+            cur = init;
+            continue;
+          }
         }
       }
       return undefined;
@@ -1023,10 +1052,59 @@ function collectFromComparison(
 }
 
 /**
- * Extract `pathname.startsWith('/prefix/')` routes ONLY when the enclosing
- * branch delegates directly to an identifiable handler function. Auth gates
- * and namespace guards (`if (pathname.startsWith('/api/')) return Response.json(...)`)
- * have no declared delegate and are skipped cleanly.
+ * Returns true when the consequence of the enclosing `if_statement` slices or
+ * substrings the matched path expression at a non-zero offset (e.g.
+ * `pathname.slice('/gedcom/'.length)`), showing inline suffix handling inside
+ * the enclosing function rather than a mere namespace guard or static pass-through.
+ */
+function consequenceExtractsPrefixSuffix(node: SyntaxNode): boolean {
+  if (enclosingFunction(node) === null) return false;
+  let cur: SyntaxNode | null = node;
+  let consequence: SyntaxNode | null = null;
+  while (cur.parent !== null) {
+    const parent = cur.parent;
+    if (FUNCTION_NODE_TYPES.has(parent.type)) break;
+    if (parent.type === 'if_statement' && parent.childForFieldName('condition')?.id === cur.id) {
+      consequence = parent.childForFieldName('consequence');
+      break;
+    }
+    cur = parent;
+  }
+  if (consequence === null) return false;
+
+  const scan = (child: SyntaxNode): boolean => {
+    if (FUNCTION_NODE_TYPES.has(child.type)) return false;
+    if (child.type === 'call_expression') {
+      const fn = unparenthesize(child.childForFieldName('function'));
+      if (fn?.type === 'member_expression') {
+        const prop = fn.childForFieldName('property')?.text;
+        const receiver = fn.childForFieldName('object');
+        if (
+          (prop === 'slice' || prop === 'substring') &&
+          receiver !== null &&
+          isPathExpression(receiver)
+        ) {
+          const args = child.childForFieldName('arguments')?.namedChildren ?? [];
+          if (args.length >= 1 && args[0].text.trim() !== '0') {
+            return true;
+          }
+        }
+      }
+    }
+    for (const next of child.namedChildren) {
+      if (scan(next)) return true;
+    }
+    return false;
+  };
+  return scan(consequence);
+}
+
+/**
+ * Extract `pathname.startsWith('/prefix/')` routes when the enclosing
+ * branch delegates to an identifiable handler function OR handles an inline
+ * suffix extraction (`pathname.slice('/prefix/'.length)`). Auth gates,
+ * namespace guards (`if (pathname.startsWith('/api/')) return Response.json(...)`),
+ * and static-asset pass-throughs (`env.ASSETS.fetch(request)`) are skipped.
  */
 function collectFromPrefixDispatch(
   node: SyntaxNode,
@@ -1047,7 +1125,9 @@ function collectFromPrefixDispatch(
   if (value === null || !isPathLiteral(value) || value === '/') return;
 
   const delegate = consequenceHandlerName(node, declaredHandlers);
-  if (!delegate) return;
+  if (!delegate) {
+    if (!consequenceExtractsPrefixSuffix(node) || !enclosingHandlerName(node)) return;
+  }
 
   const verbs = governingVerbs(node);
   pushPerVerb(out, verbs, {

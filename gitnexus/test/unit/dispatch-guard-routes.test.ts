@@ -1233,5 +1233,63 @@ describe('dispatch-guard route extraction', () => {
         'handleTeamReview',
       );
     });
+
+    it('extracts startsWith prefix routes with ternary HEAD returns, preamble declarations, and inline suffix slicing while skipping static assets', () => {
+      const tsParser = new Parser();
+      tsParser.setLanguage(TypeScript.typescript);
+      const workerCode = `
+        import { routeAgentRequest } from 'agents';
+        declare function mcp(): Promise<{ handleDownload: (...args: unknown[]) => Promise<Response> }>;
+        declare function agentGate(env: unknown, req: Request, route: unknown): unknown;
+        declare function extensionYaml(name: string): string | null;
+
+        export async function routeRequest(request: Request, env: unknown, url: URL, ctx: unknown) {
+          const pathname = url.pathname;
+          if (pathname.startsWith('/api/') && request.method !== 'GET') {
+            return Response.json({ ok: false }, { status: 403 });
+          }
+          if (pathname.startsWith('/download/') && (request.method === 'GET' || request.method === 'HEAD')) {
+            const r = await (await mcp()).handleDownload(request, env, pathname.slice('/download/'.length), ctx);
+            return request.method === 'HEAD' ? new Response(null, { status: r.status }) : r;
+          }
+          if (pathname.startsWith('/agents/')) {
+            const gate = (req: Request, route: { className: string; name: string }) => agentGate(env, req, route);
+            const r = await routeAgentRequest(request, env, { onBeforeConnect: gate, onBeforeRequest: gate });
+            if (r) return r;
+          }
+          return new Response(null, { status: 404 });
+        }
+
+        export async function crawlSpecPage(request: Request, env: { ASSETS?: { fetch: (r: Request) => Promise<Response> } }, pathname: string) {
+          if (pathname.startsWith('/gedcom/')) {
+            const yaml = extensionYaml(pathname.slice('/gedcom/'.length));
+            if (!yaml) return new Response(null, { status: 404 });
+            return new Response(yaml, { status: 200 });
+          }
+          if (env.ASSETS && (pathname.startsWith('/fonts/') || pathname.startsWith('/assets/'))) {
+            return env.ASSETS.fetch(request);
+          }
+          return null;
+        }
+      `;
+      const routes = extractDispatchGuardRoutes(tsParser.parse(workerCode), 'af/src/worker.ts');
+      expect(routes.filter((r) => ['/api/', '/fonts/', '/assets/'].includes(r.routePath))).toEqual(
+        [],
+      );
+      expect(
+        routes
+          .filter((r) => r.routePath === '/download/')
+          .map((r) => [r.httpMethod, r.handlerName, r.fallbackHandlerName]),
+      ).toEqual([
+        ['GET', 'handleDownload', 'routeRequest'],
+        ['HEAD', 'handleDownload', 'routeRequest'],
+      ]);
+      const agents = routes.find((r) => r.routePath === '/agents/');
+      expect(agents?.handlerName).toBe('routeAgentRequest');
+      expect(agents?.fallbackHandlerName).toBe('routeRequest');
+      const gedcom = routes.find((r) => r.routePath === '/gedcom/');
+      expect(gedcom?.handlerName).toBe('crawlSpecPage');
+      expect(gedcom?.fallbackHandlerName).toBeUndefined();
+    });
   });
 });
