@@ -11,7 +11,9 @@
  * @output  routeRegistry, handlerContents
  */
 
-import type { Range } from 'gitnexus-shared';
+import { readFileSync } from 'node:fs';
+import path from 'node:path';
+import type { GraphNode, Range } from 'gitnexus-shared';
 import type { PipelinePhase, PipelineContext, PhaseResult } from './types.js';
 import { getPhaseOutput } from './types.js';
 import type { ParseOutput } from './parse.js';
@@ -48,6 +50,46 @@ import { isTestFilePath } from '../utils/test-file-path.js';
 
 import { logger } from '../../logger.js';
 export { isTemplateRouteCandidate } from '../utils/template-file.js';
+
+const NON_DELEGATE_CALLEES = new Set([
+  'Response',
+  'fetch',
+  'Promise',
+  'Error',
+  'TypeError',
+  'RangeError',
+  'URL',
+  'URLSearchParams',
+  'Headers',
+  'Request',
+  'JSON',
+  'Object',
+  'Array',
+  'String',
+  'Number',
+  'Boolean',
+  'Date',
+  'Math',
+  'RegExp',
+  'Set',
+  'Map',
+  'console',
+]);
+
+/** Extract direct `return [await] helper(...)` callee names from a route dispatcher branch. */
+export function extractDelegatedCalleeNames(branchText: string): string[] {
+  const names: string[] = [];
+  const seen = new Set<string>();
+  const re = /\breturn\s+(?:await\s+)?([A-Za-z_$][\w$]*)\s*\(/g;
+  let match: RegExpExecArray | null;
+  while ((match = re.exec(branchText)) !== null) {
+    const name = match[1];
+    if (NON_DELEGATE_CALLEES.has(name) || seen.has(name)) continue;
+    seen.add(name);
+    names.push(name);
+  }
+  return names;
+}
 
 const EXPO_NAV_PATTERNS = [
   /router\.(push|replace|navigate)\(\s*['"`]([^'"`]+)['"`]/g,
@@ -951,7 +993,10 @@ export const routesPhase: PipelinePhase<RoutesOutput> = {
           method,
           ...(dr.handlerRange === undefined
             ? {}
-            : { handlerFilePath: dr.handlerFilePath ?? dr.filePath, handlerRange: dr.handlerRange }),
+            : {
+                handlerFilePath: dr.handlerFilePath ?? dr.filePath,
+                handlerRange: dr.handlerRange,
+              }),
         },
         dr.lineNumber,
       );
@@ -978,7 +1023,9 @@ export const routesPhase: PipelinePhase<RoutesOutput> = {
       for (const { handlerSymbol, handlerPath, entry } of routes) {
         handlerPaths.add(handlerPath);
         if (entry.handlerFilePath !== undefined) handlerPaths.add(entry.handlerFilePath);
-        if (handlerSymbol && handlerSymbol.node.properties.filePath === handlerPath) {
+        const symPath = handlerSymbol?.node.properties.filePath;
+        if (typeof symPath === 'string') handlerPaths.add(symPath);
+        if (handlerSymbol && symPath === handlerPath) {
           symbolRouteCounts.set(
             handlerSymbol.id,
             (symbolRouteCounts.get(handlerSymbol.id) ?? 0) + 1,
@@ -991,6 +1038,63 @@ export const routesPhase: PipelinePhase<RoutesOutput> = {
         }
       }
       handlerContents = await readFileContents(ctx.repoPath, [...handlerPaths]);
+
+      const importedByFile = new Map<string, Set<string>>();
+      for (const rel of ctx.graph.iterRelationshipsByType('IMPORTS')) {
+        const fromPath = ctx.graph.getNode(rel.sourceId)?.properties.filePath;
+        const toPath = ctx.graph.getNode(rel.targetId)?.properties.filePath;
+        if (typeof fromPath === 'string' && typeof toPath === 'string') {
+          let targets = importedByFile.get(fromPath);
+          if (!targets) {
+            targets = new Set<string>();
+            importedByFile.set(fromPath, targets);
+          }
+          targets.add(toPath);
+        }
+      }
+
+      const functionsByName = new Map<string, GraphNode[]>();
+      for (const node of ctx.graph.iterNodes()) {
+        if (node.label !== 'Function') continue;
+        const fnName = node.properties.name;
+        if (typeof fnName !== 'string') continue;
+        let list = functionsByName.get(fnName);
+        if (!list) {
+          list = [];
+          functionsByName.set(fnName, list);
+        }
+        list.push(node);
+      }
+
+      const ensureContent = (filePath: string): string | undefined => {
+        if (handlerContents?.has(filePath)) return handlerContents.get(filePath);
+        try {
+          const loaded = readFileSync(path.join(ctx.repoPath, filePath), 'utf8');
+          handlerContents?.set(filePath, loaded);
+          return loaded;
+        } catch {
+          return undefined;
+        }
+      };
+
+      const findDelegatedHandler = (
+        branchText: string,
+        fromFile: string,
+      ): GraphNode | undefined => {
+        const imported = importedByFile.get(fromFile);
+        for (const name of extractDelegatedCalleeNames(branchText)) {
+          const candidates = (functionsByName.get(name) ?? []).filter((n) => {
+            const p = n.properties.filePath;
+            return p === fromFile || imported?.has(p as string);
+          });
+          if (candidates.length === 1) return candidates[0];
+          const importedMatch = candidates.find((n) =>
+            imported?.has(n.properties.filePath as string),
+          );
+          if (importedMatch) return importedMatch;
+        }
+        return undefined;
+      };
 
       const linesByPath = new Map<string, string[] | undefined>();
       const linesFor = (filePath: string) =>
@@ -1045,7 +1149,10 @@ export const routesPhase: PipelinePhase<RoutesOutput> = {
             : sharesScope && !dataRoute
               ? JSON.stringify([analysisKey, 'branch', routeKey])
               : JSON.stringify([analysisKey, sameFileHandler ? handlerSymbolId : null]);
-        const shapesFor = (cache: typeof shapes, extract: (text: string) => ReturnType<typeof extractResponseShapes>) =>
+        const shapesFor = (
+          cache: typeof shapes,
+          extract: (text: string) => ReturnType<typeof extractResponseShapes>,
+        ) =>
           readOnce(cache, shapeKey, () => {
             let text: string | undefined;
             if (base !== undefined && span !== undefined) {
@@ -1063,16 +1170,54 @@ export const routesPhase: PipelinePhase<RoutesOutput> = {
               if (text === undefined) text = analysisContent();
               if (text && sharesScope && !dataRoute) {
                 const routeLine = routeLineNumbers.get(routeKey);
-                const relLine = routeLine !== undefined ? routeLine - contentStartLine + 1 : undefined;
+                const relLine =
+                  routeLine !== undefined ? routeLine - contentStartLine + 1 : undefined;
                 const branchContent = extractRouteBranchContent(text, url, routeMethod, relLine);
                 if (branchContent !== undefined) text = branchContent;
               }
             }
-            return text ? extract(text) : {};
+            const initial = text ? extract(text) : {};
+            if (initial.responseKeys?.length || initial.errorKeys?.length) return initial;
+
+            if (!handlerPath.endsWith('.php')) {
+              if (handlerSymbol && handlerSymbol.id !== sameFileHandler?.id) {
+                const symFile = handlerSymbol.node.properties.filePath;
+                if (typeof symFile === 'string') {
+                  ensureContent(symFile);
+                  const symText = handlerSymbolContent(linesFor(symFile), handlerSymbol.node);
+                  if (symText) {
+                    const symShapes = extractResponseShapes(symText, helpersFor(symFile));
+                    if (symShapes.responseKeys?.length || symShapes.errorKeys?.length) {
+                      return symShapes;
+                    }
+                  }
+                }
+              }
+              if (sharesScope && !dataRoute && text) {
+                const target = findDelegatedHandler(text, handlerPath);
+                const targetFile = target?.properties.filePath;
+                if (target && typeof targetFile === 'string') {
+                  ensureContent(targetFile);
+                  const delegateText = handlerSymbolContent(linesFor(targetFile), target);
+                  if (delegateText) {
+                    const delegateShapes = extractResponseShapes(
+                      delegateText,
+                      helpersFor(targetFile),
+                    );
+                    if (delegateShapes.responseKeys?.length || delegateShapes.errorKeys?.length) {
+                      return delegateShapes;
+                    }
+                  }
+                }
+              }
+            }
+            return initial;
           });
         const { responseKeys, errorKeys } = handlerPath.endsWith('.php')
           ? shapesFor(phpShapes, extractPHPResponseShapes)
-          : shapesFor(shapes, (text) => extractResponseShapes(text, helpersFor(base ?? handlerPath)));
+          : shapesFor(shapes, (text) =>
+              extractResponseShapes(text, helpersFor(base ?? handlerPath)),
+            );
 
         const routeNodeId = generateId('Route', routeKey);
         ctx.graph.addNode({

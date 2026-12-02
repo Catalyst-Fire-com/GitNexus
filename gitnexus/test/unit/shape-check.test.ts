@@ -4,6 +4,7 @@ import {
   extractResponseShapes,
 } from '../../src/core/ingestion/route-extractors/response-shapes.js';
 import { extractConsumerAccessedKeys } from '../../src/core/ingestion/call-processor.js';
+import { extractDelegatedCalleeNames } from '../../src/core/ingestion/pipeline-phases/routes.js';
 
 describe('extractResponseShapes', () => {
   it('extracts unquoted keys from .json() call', () => {
@@ -242,5 +243,18 @@ describe('extractConsumerAccessedKeys', () => {
     expect(keys).not.toContain('writeHead');
     expect(keys).not.toContain('end');
     expect(keys).not.toContain('setHeader');
+  });
+});
+
+describe('extractDelegatedCalleeNames', () => {
+  it('extracts delegated Worker route helpers while skipping built-ins', () => {
+    const branch = `
+      if (pathname === '/api/me' && request.method === 'GET') {
+        if (!ok) return Response.json({ ok: false }, { status: 401 });
+        return await handleMe(request, env);
+      }
+      if (pathname === '/api/kept-audit') return handleKeptAudit(request, env);
+    `;
+    expect(extractDelegatedCalleeNames(branch)).toEqual(['handleMe', 'handleKeptAudit']);
   });
 });
