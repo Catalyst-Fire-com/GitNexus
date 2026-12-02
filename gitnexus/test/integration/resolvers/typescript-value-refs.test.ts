@@ -633,3 +633,43 @@ export function RoomPage() {
     expect(propDispatchCalls).toEqual([]);
   });
 });
+
+describe('React.lazy dynamic import().then((m) => ({ default: m.Component })) resolution', () => {
+  let repoDir: string;
+  let result: PipelineResult;
+
+  beforeAll(async () => {
+    repoDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gn-tsx-react-lazy-'));
+    writeFixtureRepo(repoDir, {
+      'src/Workspace.tsx': `
+export function Workspace() {
+  return <div />;
+}
+`,
+      'src/App.tsx': `
+import { lazy } from 'react';
+const Workspace = lazy(() => import('./Workspace').then((m) => ({ default: m.Workspace })));
+export function App() {
+  return <Workspace />;
+}
+`,
+    });
+    result = await runPipelineFromRepo(repoDir, () => {}, {});
+  }, 120000);
+
+  afterAll(() => {
+    if (repoDir !== undefined) fs.rmSync(repoDir, { recursive: true, force: true });
+  });
+
+  it('links App.tsx to Workspace.tsx via IMPORTS and to Workspace component via ACCESSES', () => {
+    const imports = getRelationships(result, 'IMPORTS').filter(
+      (e) => e.sourceFilePath === 'src/App.tsx' && e.targetFilePath === 'src/Workspace.tsx',
+    );
+    expect(imports.length).toBeGreaterThan(0);
+
+    const accesses = edgesFrom(getRelationships(result, 'ACCESSES'), 'src/App.tsx').filter(
+      (e) => e.target === 'Workspace' && e.rel.targetId.includes('src/Workspace.tsx'),
+    );
+    expect(accesses.length).toBeGreaterThan(0);
+  });
+});

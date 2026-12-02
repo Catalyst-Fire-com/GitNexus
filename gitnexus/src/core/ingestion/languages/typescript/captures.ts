@@ -1703,6 +1703,62 @@ function synthesizeDestructuringBindings(root: SyntaxNode, out: CaptureMatch[]):
       });
     }
   }
+  for (const call of relevantNodesRightFirst(root, ['call_expression'])) {
+    const fn = call.childForFieldName('function');
+    if (fn === null || fn.type !== 'member_expression') continue;
+    if (fn.childForFieldName('property')?.text !== 'then') continue;
+    let obj = fn.childForFieldName('object');
+    while (obj !== null && obj.type === 'parenthesized_expression') {
+      obj = obj.namedChild(0);
+    }
+    if (
+      obj === null ||
+      obj.type !== 'call_expression' ||
+      obj.childForFieldName('function')?.type !== 'import'
+    ) {
+      continue;
+    }
+    const specArg = obj.childForFieldName('arguments')?.namedChild(0);
+    if (specArg === null || specArg === undefined || specArg.type !== 'string') continue;
+    const cb = call.childForFieldName('arguments')?.namedChildren.find((c) => c.type !== 'comment');
+    if (cb === undefined || (cb.type !== 'arrow_function' && cb.type !== 'function_expression')) {
+      continue;
+    }
+    let paramNameNode: SyntaxNode | null = null;
+    const bareParam = cb.childForFieldName('parameter');
+    if (bareParam?.type === 'identifier') {
+      paramNameNode = bareParam;
+    } else {
+      const paramsNode = cb.childForFieldName('parameters');
+      const firstParam = paramsNode?.namedChildren.find(
+        (c) => c.type === 'required_parameter' || c.type === 'optional_parameter',
+      );
+      const pattern = firstParam?.childForFieldName('pattern');
+      if (
+        firstParam &&
+        firstParam.childForFieldName('type') === null &&
+        pattern?.type === 'identifier'
+      ) {
+        paramNameNode = pattern;
+      }
+    }
+    if (paramNameNode === null) continue;
+    const spec = specArg.text.slice(1, -1);
+    const typeText = `typeof import("${spec}")`;
+    out.push({
+      '@type-binding.name': syntheticCapture(
+        '@type-binding.name',
+        paramNameNode,
+        paramNameNode.text,
+      ),
+      '@type-binding.type': syntheticCapture('@type-binding.type', paramNameNode, typeText),
+      '@type-binding.annotation': syntheticCapture(
+        '@type-binding.annotation',
+        paramNameNode,
+        typeText,
+      ),
+    });
+  }
   for (const param of relevantNodesRightFirst(root, ['required_parameter', 'optional_parameter'])) {
     const pattern = param.childForFieldName('pattern');
     if (pattern === undefined || pattern === null || pattern.type !== 'object_pattern') continue;

@@ -1127,4 +1127,17 @@ interface Sub extends Omit<Base, 'b'> {}`,
       .map((m) => m['@reference.name']?.text);
     expect(bases.sort()).toEqual(['Base', 'VaultIndex']);
   });
+
+  it('synthesizes typeof import(...) type bindings for import().then(m => ...) callback params', () => {
+    const bindings = emitTsScopeCaptures(
+      `const Workspace = lazy(() => import('./Workspace').then((m) => ({ default: m.Workspace })));
+import('./RoomPage').then(r => ({ default: r.RoomPage }));`,
+      'App.tsx',
+    )
+      .map((m) => interpretTsTypeBinding(m))
+      .filter((x): x is NonNullable<typeof x> => x !== null)
+      .map((x) => [x.boundName, x.rawTypeName]);
+    expect(bindings).toContainEqual(['m', 'typeof import("./Workspace")']);
+    expect(bindings).toContainEqual(['r', 'typeof import("./RoomPage")']);
+  });
 });

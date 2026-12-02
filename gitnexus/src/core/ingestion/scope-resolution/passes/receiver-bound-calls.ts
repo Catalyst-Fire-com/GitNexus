@@ -2644,7 +2644,7 @@ function emitReceiverBoundCallsInPass(
       }
       if (
         targetFiles === undefined &&
-        site.kind === 'call' &&
+        (site.kind === 'call' || site.kind === 'read') &&
         !receiverName.includes('.') &&
         !receiverName.includes('(')
       ) {
