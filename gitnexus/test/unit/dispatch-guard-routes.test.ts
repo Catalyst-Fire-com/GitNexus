@@ -1189,5 +1189,49 @@ describe('dispatch-guard route extraction', () => {
       expect(byUrl.get('/api/version')?.handlerName).toBe('routeRequest');
       expect(byUrl.get('/api/version')?.fallbackHandlerName).toBeUndefined();
     });
+
+    it('extracts startsWith prefix routes with delegated, guarded-return, or lazy dynamic-import handlers and ignores namespace guards', () => {
+      const tsParser = new Parser();
+      tsParser.setLanguage(TypeScript.typescript);
+      const workerCode = `
+        import { handleUploadRoute } from './upload';
+        export async function routeRequest(request: Request, env: unknown, url: URL, ctx: unknown) {
+          const pathname = url.pathname;
+          if (pathname.startsWith('/api/') && request.method !== 'GET') {
+            return Response.json({ ok: false }, { status: 403 });
+          }
+          if (pathname.startsWith('/download/') && (request.method === 'GET' || request.method === 'HEAD')) {
+            const r = await (await mcp()).handleDownload(request, env, pathname.slice('/download/'.length), ctx);
+            if (r) return r;
+          }
+          if (pathname.startsWith('/upload/')) {
+            const r = await handleUploadRoute(request, env, ctx, pathname);
+            if (r) return r;
+          }
+          if (pathname === '/team/review' || pathname.startsWith('/api/team/')) {
+            const r = await (await import('./team-review')).handleTeamReview(request, env, url);
+            if (r) return r;
+          }
+          return new Response(null, { status: 404 });
+        }
+      `;
+      const routes = extractDispatchGuardRoutes(tsParser.parse(workerCode), 'af/src/worker.ts');
+      expect(routes.filter((r) => r.routePath === '/api/')).toEqual([]);
+      expect(
+        routes
+          .filter((r) => r.routePath === '/download/')
+          .map((r) => [r.httpMethod, r.handlerName]),
+      ).toEqual([
+        ['GET', 'handleDownload'],
+        ['HEAD', 'handleDownload'],
+      ]);
+      expect(routes.find((r) => r.routePath === '/upload/')?.handlerName).toBe('handleUploadRoute');
+      expect(routes.find((r) => r.routePath === '/team/review')?.handlerName).toBe(
+        'handleTeamReview',
+      );
+      expect(routes.find((r) => r.routePath === '/api/team/')?.handlerName).toBe(
+        'handleTeamReview',
+      );
+    });
   });
 });

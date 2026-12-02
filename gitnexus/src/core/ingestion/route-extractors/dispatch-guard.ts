@@ -551,6 +551,10 @@ const NON_HANDLER_CALLEES: ReadonlySet<string> = new Set([
   'text',
   'html',
   'redirect',
+  'sendJson',
+  'sendText',
+  'sendHtml',
+  'sendError',
   'jsonNoStore',
   'unauthorized',
   'forbidden',
@@ -564,14 +568,65 @@ const NON_HANDLER_CALLEES: ReadonlySet<string> = new Set([
   'warn',
 ]);
 
-function unwrapConsequenceCall(stmt: SyntaxNode | null): string | undefined {
+interface UnwrappedConsequenceCall {
+  readonly name: string;
+  readonly dynamicImport: boolean;
+}
+
+function unwrapReturnedIdentifier(stmt: SyntaxNode | null, varName: string): boolean {
   let cur = stmt;
   while (cur !== null) {
     if (cur.type === 'statement_block') {
       const children = cur.namedChildren.filter((c) => c.type !== 'comment');
-      if (children.length !== 1) return undefined;
+      if (children.length !== 1) return false;
       cur = children[0];
       continue;
+    }
+    if (cur.type === 'return_statement') {
+      const expr = unparenthesize(cur.namedChildren[0] ?? null);
+      return expr?.type === 'identifier' && expr.text === varName;
+    }
+    return false;
+  }
+  return false;
+}
+
+function unwrapGuardedReturnInit(stmt0: SyntaxNode, stmt1: SyntaxNode): SyntaxNode | null {
+  if (stmt0.type !== 'lexical_declaration' && stmt0.type !== 'variable_declaration') return null;
+  const declarators = stmt0.namedChildren.filter((c) => c.type === 'variable_declarator');
+  if (declarators.length !== 1) return null;
+  const nameNode = declarators[0].childForFieldName('name');
+  const initExpr = declarators[0].childForFieldName('value') ?? null;
+  if (nameNode?.type !== 'identifier' || initExpr === null) return null;
+
+  if (stmt1.type !== 'if_statement' || stmt1.childForFieldName('alternative') !== null) {
+    return null;
+  }
+  const cond = unparenthesize(stmt1.childForFieldName('condition'));
+  if (cond?.type !== 'identifier' || cond.text !== nameNode.text) return null;
+  if (!unwrapReturnedIdentifier(stmt1.childForFieldName('consequence'), nameNode.text)) {
+    return null;
+  }
+  return initExpr;
+}
+
+function unwrapConsequenceCall(stmt: SyntaxNode | null): UnwrappedConsequenceCall | undefined {
+  let cur = stmt;
+  while (cur !== null) {
+    if (cur.type === 'statement_block') {
+      const children = cur.namedChildren.filter((c) => c.type !== 'comment');
+      if (children.length === 1) {
+        cur = children[0];
+        continue;
+      }
+      if (children.length === 2) {
+        const init = unwrapGuardedReturnInit(children[0], children[1]);
+        if (init !== null) {
+          cur = init;
+          continue;
+        }
+      }
+      return undefined;
     }
     if (cur.type === 'return_statement' || cur.type === 'expression_statement') {
       cur = cur.namedChildren[0] ?? null;
@@ -583,9 +638,20 @@ function unwrapConsequenceCall(stmt: SyntaxNode | null): string | undefined {
       continue;
     }
     if (cur.type === 'call_expression') {
-      const fn = cur.childForFieldName('function');
+      const fn = unparenthesize(cur.childForFieldName('function'));
       if (fn?.type === 'identifier' && !NON_HANDLER_CALLEES.has(fn.text)) {
-        return fn.text;
+        return { name: fn.text, dynamicImport: false };
+      }
+      if (fn?.type === 'member_expression') {
+        const obj = unparenthesize(fn.childForFieldName('object'));
+        const prop = fn.childForFieldName('property');
+        if (
+          obj?.type === 'await_expression' &&
+          prop !== null &&
+          !NON_HANDLER_CALLEES.has(prop.text)
+        ) {
+          return { name: prop.text, dynamicImport: true };
+        }
       }
     }
     return undefined;
@@ -648,8 +714,8 @@ function consequenceHandlerName(
     const parent = cur.parent;
     if (FUNCTION_NODE_TYPES.has(parent.type)) break;
     if (parent.type === 'if_statement' && parent.childForFieldName('condition')?.id === cur.id) {
-      const name = unwrapConsequenceCall(parent.childForFieldName('consequence'));
-      return name && declaredHandlers.has(name) ? name : undefined;
+      const hit = unwrapConsequenceCall(parent.childForFieldName('consequence'));
+      return hit && (hit.dynamicImport || declaredHandlers.has(hit.name)) ? hit.name : undefined;
     }
     cur = parent;
   }
@@ -664,8 +730,8 @@ function switchArmHandlerName(
   const value = arm.childForFieldName('value');
   const body = arm.namedChildren.filter((c) => c.id !== value?.id && c.type !== 'comment');
   if (body.length !== 1) return undefined;
-  const name = unwrapConsequenceCall(body[0]);
-  return name && declaredHandlers.has(name) ? name : undefined;
+  const hit = unwrapConsequenceCall(body[0]);
+  return hit && (hit.dynamicImport || declaredHandlers.has(hit.name)) ? hit.name : undefined;
 }
 
 /**
@@ -879,9 +945,10 @@ export function extractDispatchGuardRoutes(
   const visit = (node: SyntaxNode): void => {
     if (node.type === 'binary_expression')
       collectFromComparison(node, found, constants, declaredHandlers);
-    else if (node.type === 'call_expression')
+    else if (node.type === 'call_expression') {
       collectFromRegexDispatch(node, found, regexes, matches);
-    else if (node.type === 'switch_statement')
+      collectFromPrefixDispatch(node, found, constants, declaredHandlers);
+    } else if (node.type === 'switch_statement')
       collectFromSwitch(node, found, constants, declaredHandlers);
     else if (node.type === 'variable_declarator') noteDeclaration(node, matches);
     else if (
@@ -953,6 +1020,41 @@ function collectFromComparison(
     });
     return;
   }
+}
+
+/**
+ * Extract `pathname.startsWith('/prefix/')` routes ONLY when the enclosing
+ * branch delegates directly to an identifiable handler function. Auth gates
+ * and namespace guards (`if (pathname.startsWith('/api/')) return Response.json(...)`)
+ * have no declared delegate and are skipped cleanly.
+ */
+function collectFromPrefixDispatch(
+  node: SyntaxNode,
+  out: GuardRoute[],
+  constants: ConstantMap,
+  declaredHandlers: ReadonlySet<string>,
+): void {
+  const fn = node.childForFieldName('function');
+  if (fn === null || fn.type !== 'member_expression') return;
+  if (fn.childForFieldName('property')?.text !== 'startsWith') return;
+  const receiver = fn.childForFieldName('object');
+  if (receiver === null || !isPathExpression(receiver)) return;
+  if (isNegatedContext(node)) return;
+
+  const args = node.childForFieldName('arguments')?.namedChildren ?? [];
+  if (args.length !== 1) return;
+  const value = literalValue(args[0], constants);
+  if (value === null || !isPathLiteral(value) || value === '/') return;
+
+  const delegate = consequenceHandlerName(node, declaredHandlers);
+  if (!delegate) return;
+
+  const verbs = governingVerbs(node);
+  pushPerVerb(out, verbs, {
+    url: value,
+    ...delegateAttribution(node, delegate),
+    line: node.startPosition.row + 1,
+  });
 }
 
 /**
