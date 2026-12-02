@@ -439,3 +439,83 @@ export function invokeThings(arr: unknown[], fn: () => void, bag: Record<string,
     }
   }, 120000);
 });
+
+describe('callable functions referenced as values emit USES edges', () => {
+  let repoDir: string;
+  let result: PipelineResult;
+
+  beforeAll(async () => {
+    repoDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gn-ts-callable-uses-'));
+    writeFixtureRepo(repoDir, {
+      'src/handlers.ts': `
+export function importedArgFn(): void {}
+export function importedArrFn(): void {}
+export function importedRetFn(): void {}
+export function importedVarFn(): void {}
+`,
+      'src/consumer.ts': `
+import { importedArgFn, importedArrFn, importedRetFn, importedVarFn } from './handlers.js';
+
+function localArgFn(): void {}
+function localArrFn(): void {}
+function localRetFn(): void {}
+function localVarFn(): void {}
+function register(_fn: () => void): void {}
+
+export function wireCallbacks() {
+  register(localArgFn);
+  register(importedArgFn);
+  const arr = [localArrFn, importedArrFn];
+  const alias = localVarFn;
+  const impAlias = importedVarFn;
+  return { arr, alias, impAlias };
+}
+
+export function returnLocalFn() {
+  return localRetFn;
+}
+
+export function returnImportedFn() {
+  return importedRetFn;
+}
+`,
+    });
+    result = await runPipelineFromRepo(repoDir, () => {}, {});
+  }, 120000);
+
+  afterAll(() => {
+    if (repoDir !== undefined) fs.rmSync(repoDir, { recursive: true, force: true });
+  });
+
+  it('emits USES or ACCESSES edges for argument, array, declarator, and return positions (cross-file and same-file)', () => {
+    const usesEdges = edgesFrom(getRelationships(result, 'USES'), 'src/consumer.ts').filter(
+      (e) => e.rel.reason === 'callable-value-reference',
+    );
+    const accessesEdges = edgesFrom(getRelationships(result, 'ACCESSES'), 'src/consumer.ts');
+    const allValueEdges = [...usesEdges, ...accessesEdges];
+
+    const wireAllTargets = new Set(
+      allValueEdges.filter((e) => e.source === 'wireCallbacks').map((e) => e.target),
+    );
+    expect(wireAllTargets.has('localArgFn')).toBe(true);
+    expect(wireAllTargets.has('importedArgFn')).toBe(true);
+    expect(wireAllTargets.has('localArrFn')).toBe(true);
+    expect(wireAllTargets.has('importedArrFn')).toBe(true);
+    expect(wireAllTargets.has('localVarFn')).toBe(true);
+    expect(wireAllTargets.has('importedVarFn')).toBe(true);
+
+    const retLocal = allValueEdges.filter((e) => e.source === 'returnLocalFn').map((e) => e.target);
+    expect(retLocal).toContain('localRetFn');
+
+    const retImported = allValueEdges
+      .filter((e) => e.source === 'returnImportedFn')
+      .map((e) => e.target);
+    expect(retImported).toContain('importedRetFn');
+
+    const propDispatchCalls = edgesFrom(
+      getRelationships(result, 'CALLS'),
+      'src/consumer.ts',
+    ).filter((c) => c.rel.reason === DISPATCH_REASON);
+    expect(propDispatchCalls).toEqual([]);
+  });
+});

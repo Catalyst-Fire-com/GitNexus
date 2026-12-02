@@ -1513,6 +1513,9 @@ ${nullTernaryQuery('typescript')}
 (arguments
   (identifier) @reference.name @reference.read.identifier)
 
+(array
+  (identifier) @reference.name @reference.read.identifier)
+
 (assignment_pattern
   right: (identifier) @reference.name @reference.read.identifier)
 

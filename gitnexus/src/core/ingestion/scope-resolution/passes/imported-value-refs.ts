@@ -27,7 +27,8 @@ import type { KnowledgeGraph } from '../../../graph/types.js';
 import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
 import type { GraphNodeLookup } from '../graph-bridge/node-lookup.js';
 import { tryEmitEdge } from '../graph-bridge/edges.js';
-import { findValueBindingInScope } from '../scope/walkers.js';
+import { resolveCallerGraphId, resolveDefGraphId } from '../graph-bridge/ids.js';
+import { findCallableBindingInScope, findValueBindingInScope } from '../scope/walkers.js';
 import { callableFlowSiteKey } from './callable-value-flow.js';
 import {
   sourceBindingForDefinition,
@@ -102,7 +103,41 @@ export function emitImportedValueReferences(
               );
             },
       );
-      if (def === undefined) continue;
+      if (def === undefined) {
+        if (site.kind === 'read' && site.inCalleePosition !== true) {
+          const callableDef = findCallableBindingInScope(site.inScope, site.name, indexes, {
+            position: site.atRange,
+            purpose: 'value',
+          });
+          if (callableDef !== undefined) {
+            const callerId = resolveCallerGraphId(
+              site.callerScope ?? site.inScope,
+              indexes,
+              nodeLookup,
+              site.atRange,
+            );
+            const targetId = resolveDefGraphId(callableDef.filePath, callableDef, nodeLookup);
+            if (
+              callerId !== undefined &&
+              targetId !== undefined &&
+              callerId !== targetId &&
+              tryEmitEdge(
+                graph,
+                indexes,
+                nodeLookup,
+                { ...site, kind: 'value-ref' },
+                callableDef,
+                'callable-value-reference',
+                seen,
+                IMPORTED_VALUE_CONFIDENCE,
+              )
+            ) {
+              emitted++;
+            }
+          }
+        }
+        continue;
+      }
       // See the header: same-file hits are already resolved, and accepting
       // them here would start emitting edges to block-local values.
       if (def.filePath === parsed.filePath) continue;
