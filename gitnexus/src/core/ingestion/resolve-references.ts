@@ -560,6 +560,7 @@ function lookupForSite(
           ? fieldHits.filter((hit) => hit.def?.type !== 'Property')
           : fieldHits;
       if (receiverlessFieldHits.length > 0) return receiverlessFieldHits;
+      if (site.explicitReceiver !== undefined) return [];
       const methodHits = methodRegistry.lookup(site.name, lookupScope, lookupOptions);
       if (methodHits.length > 0) return methodHits;
       return classRegistry.lookup(site.name, lookupScope, lookupOptions);

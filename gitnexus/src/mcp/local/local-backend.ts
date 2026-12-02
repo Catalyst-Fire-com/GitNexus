@@ -3967,9 +3967,17 @@ export class LocalBackend {
     const definitions: any[] = []; // standalone symbols not in any process
 
     const nodeIds = merged.map(([, m]) => m.data?.nodeId).filter((id): id is string => !!id);
+    const uniqueNames = [
+      ...new Set(
+        merged
+          .filter(([, m]) => !!m.data?.nodeId && typeof m.data?.name === 'string' && m.data.name)
+          .map(([, m]) => m.data.name as string),
+      ),
+    ];
 
     const processRowsByNode = new Map<string, any[]>();
     const cohesionByNode = new Map<string, { cohesion: number; module?: string }>();
+    const sameNameCountByName = new Map<string, number>();
     // Set when a batched enrichment query throws a REAL failure (timeout, lock,
     // native fault) — NOT the benign "no Process/Community table" case, which is
     // a normal config (a repo analyzed without processes/communities) and must
@@ -4052,6 +4060,30 @@ export class LocalBackend {
       }
     }
 
+    for (const names of chunk(uniqueNames, LBUG_QUERY_BATCH_SIZE)) {
+      try {
+        const rows = await executeParameterized(
+          repo.lbugPath,
+          `
+          MATCH (n)
+          WHERE n.name IN $names
+            AND label(n) IN ['Function', 'Method', 'Class', 'Interface', 'TypeAlias', 'Const', 'Variable']
+          RETURN n.name AS name, count(n) AS cnt
+        `,
+          { names },
+        );
+        for (const row of rows) {
+          const name = String(row.name ?? row[0] ?? '');
+          const cnt = Number(row.cnt ?? row[1] ?? 0);
+          if (name && Number.isFinite(cnt) && cnt > 0) {
+            sameNameCountByName.set(name, (sameNameCountByName.get(name) ?? 0) + cnt);
+          }
+        }
+      } catch (e) {
+        logQueryError('query:same-name-count', e);
+      }
+    }
+
     // Aggregation is unchanged from the per-symbol version — it now reads the
     // pre-fetched maps instead of issuing a query per symbol. Iterating `merged`
     // in the same (sorted) order preserves processMap insertion order, the
@@ -4072,6 +4104,7 @@ export class LocalBackend {
       const coh = cohesionByNode.get(sym.nodeId);
       const cohesion = coh?.cohesion ?? 0;
       const module = coh?.module;
+      const sameNameCount = sameNameCountByName.get(sym.name) ?? 0;
 
       const symbolEntry = {
         id: sym.nodeId,
@@ -4081,6 +4114,7 @@ export class LocalBackend {
         startLine: toDisplayLine(sym.startLine),
         endLine: toDisplayLine(sym.endLine),
         ...(module ? { module } : {}),
+        ...(sameNameCount > 1 ? { sameNameCount } : {}),
       };
 
       if (processRows.length === 0) {
