@@ -1615,6 +1615,10 @@ export const TSX_JSX_QUERY_SUFFIX = `
   name: (member_expression
     object: (_) @reference.receiver
     property: (property_identifier) @reference.name)) @reference.call.member
+
+;; JSX expression bare-identifier reads: onClick={startCall}, onPointerDown={onPointerDown}, onLoad={onImgLoad}
+(jsx_expression
+  (identifier) @reference.name @reference.read.identifier)
 `;
 
 let _tsParser: Parser | null = null;

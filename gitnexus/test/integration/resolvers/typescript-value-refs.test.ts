@@ -584,3 +584,52 @@ export const PLACES = [
     expect(propDispatchCalls).toEqual([]);
   });
 });
+
+describe('TSX JSX expression bare identifiers emit ACCESSES or USES edges', () => {
+  let repoDir: string;
+  let result: PipelineResult;
+
+  beforeAll(async () => {
+    repoDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gn-tsx-jsx-expr-uses-'));
+    writeFixtureRepo(repoDir, {
+      'src/handlers.ts': `
+export function importedOnLoad(): void {}
+`,
+      'src/RoomPage.tsx': `
+import { importedOnLoad } from './handlers.js';
+
+function startCall(): void {}
+const onPointerDown = (): void => {};
+
+export function RoomPage() {
+  return <button onClick={startCall} onPointerDown={onPointerDown} onLoad={importedOnLoad} />;
+}
+`,
+    });
+    result = await runPipelineFromRepo(repoDir, () => {}, {});
+  }, 120000);
+
+  afterAll(() => {
+    if (repoDir !== undefined) fs.rmSync(repoDir, { recursive: true, force: true });
+  });
+
+  it('links RoomPage to startCall, onPointerDown, and importedOnLoad via ACCESSES or USES without property-dispatch', () => {
+    const jsxTargets = new Set([
+      ...edgesFrom(getRelationships(result, 'ACCESSES'), 'src/RoomPage.tsx')
+        .filter((e) => e.source === 'RoomPage')
+        .map((e) => e.target),
+      ...edgesFrom(getRelationships(result, 'USES'), 'src/RoomPage.tsx')
+        .filter((e) => e.source === 'RoomPage')
+        .map((e) => e.target),
+    ]);
+    expect(jsxTargets.has('startCall')).toBe(true);
+    expect(jsxTargets.has('onPointerDown')).toBe(true);
+    expect(jsxTargets.has('importedOnLoad')).toBe(true);
+
+    const propDispatchCalls = edgesFrom(
+      getRelationships(result, 'CALLS'),
+      'src/RoomPage.tsx',
+    ).filter((c) => c.rel.reason === DISPATCH_REASON);
+    expect(propDispatchCalls).toEqual([]);
+  });
+});
