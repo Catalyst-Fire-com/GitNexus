@@ -5920,6 +5920,48 @@ export class LocalBackend {
     assertContextRefs(incomingRows);
     assertContextRefs(incomingAdvisedRows);
     incomingRows.push(...incomingAdvisedRows);
+    if (symId.startsWith('Method:')) {
+      try {
+        const implCallerRows = await executeParameterized(
+          repo.lbugPath,
+          `
+          MATCH (n {id: $symId})-[:CodeRelation {type: 'METHOD_IMPLEMENTS'}]->(base)<-[:CodeRelation {type: 'CALLS'}]-(caller)
+          RETURN DISTINCT 'CALLS' AS relType, caller.id AS uid, caller.name AS name, caller.filePath AS filePath, label(caller) AS kind
+          ORDER BY uid
+          LIMIT 30
+        `,
+          { symId },
+        );
+        const existingCallUids = new Set(
+          incomingRows.filter((r) => (r.relType || r[0]) === 'CALLS').map((r) => r.uid || r[1]),
+        );
+        for (const r of implCallerRows) {
+          const uid = r?.uid ?? r?.[1];
+          const name = r?.name ?? r?.[2];
+          const filePath = r?.filePath ?? r?.[3];
+          if (
+            typeof uid === 'string' &&
+            typeof name === 'string' &&
+            typeof filePath === 'string' &&
+            uid &&
+            name &&
+            filePath &&
+            !existingCallUids.has(uid)
+          ) {
+            existingCallUids.add(uid);
+            incomingRows.push({
+              relType: 'CALLS',
+              uid,
+              name,
+              filePath,
+              kind: typeof (r?.kind ?? r?.[4]) === 'string' ? (r?.kind ?? r?.[4]) : 'Function',
+            });
+          }
+        }
+      } catch {
+        /* best-effort interface/contract caller propagation */
+      }
+    }
     let typedPropertyRows: any[] = [];
 
     // Fix #480: Class/Interface nodes have no direct CALLS/IMPORTS edges —
@@ -6061,7 +6103,7 @@ export class LocalBackend {
         repo.lbugPath,
         `
       MATCH ${referenceAnchor}-[r:CodeRelation]->(target)
-      WHERE r.type IN ['CALLS', 'IMPORTS', 'EXTENDS', 'IMPLEMENTS', 'MEMBER_OF', 'USES', 'DECLARES', 'HAS_METHOD', 'HAS_PROPERTY', 'METHOD_OVERRIDES', 'OVERRIDES', 'METHOD_IMPLEMENTS', 'ACCESSES']
+      WHERE r.type IN ['CALLS', 'IMPORTS', 'EXTENDS', 'IMPLEMENTS', 'MEMBER_OF', 'USES', 'DECLARES', 'HAS_METHOD', 'HAS_PROPERTY', 'METHOD_OVERRIDES', 'OVERRIDES', 'METHOD_IMPLEMENTS', 'ACCESSES', 'FETCHES']
         AND (r.type <> 'MEMBER_OF' OR labels(target) <> 'Community')
       RETURN DISTINCT r.type AS relType, target.id AS uid, target.name AS name, target.filePath AS filePath, labels(target)[0] AS kind
       ORDER BY uid, relType
@@ -9210,6 +9252,35 @@ export class LocalBackend {
     // Fetch one sentinel row beyond the cap so generated object bindings
     // degrade visibly instead of allocating an unbounded seed frontier.
     const OBJECT_CALLABLE_MEMBER_CAP = 5000;
+
+    // Seed implemented interface/contract methods so upstream impact walks
+    // callers typed against the contract (e.g. DirVaultIndex.years -> VaultIndex.years).
+    if (
+      direction === 'upstream' &&
+      symId.startsWith('Method:') &&
+      relationTypes.includes('CALLS')
+    ) {
+      try {
+        const implBaseRows = await executeParameterized(
+          repo.lbugPath,
+          `
+          MATCH (n {id: $symId})-[:CodeRelation {type: 'METHOD_IMPLEMENTS'}]->(base)
+          RETURN DISTINCT base.id AS baseId
+          LIMIT 20
+        `,
+          { symId },
+        );
+        for (const r of implBaseRows) {
+          const baseId = r?.baseId ?? r?.[0];
+          if (typeof baseId === 'string' && baseId && !visited.has(baseId)) {
+            visited.add(baseId);
+            frontier.push(baseId);
+          }
+        }
+      } catch {
+        /* best-effort interface/contract caller seeding */
+      }
+    }
 
     // #480: Some graphs target the Constructor with CALLS and the owning
     // File with IMPORTS. Seed both so the traversal can reach those edges.
