@@ -56,6 +56,7 @@ import {
   type WorkspacePackageOptions,
 } from '../typescript/workspace-packages.js';
 import { isJsSelfBoundCallableFallbackPlausible } from './callable-visibility.js';
+import { collectEcmaScopeContextPaths } from '../ecma-scope-context.js';
 
 async function loadResolutionConfig(repoPath: string, options?: WorkspacePackageOptions) {
   return {
@@ -82,6 +83,13 @@ const javascriptScopeResolver: ScopeResolver = {
   ownedMembersBindAtModuleScope: false,
 
   resolveImportTarget: makeJsResolveImportTarget(),
+  collectScopeContextPaths: (contextOptions) =>
+    collectEcmaScopeContextPaths({
+      ownLanguage: SupportedLanguages.JavaScript,
+      resolveImportTarget: javascriptScopeResolver.resolveImportTarget,
+      languageProvider: javascriptProvider,
+      ...contextOptions,
+    }),
   moduleExports: typescriptModuleExports,
 
   // JavaScript resolution reads the same declared inputs TypeScript does —

@@ -60,6 +60,7 @@ import {
   loadNuxtAutoImports,
   type NuxtAutoImportConfig,
 } from './nuxt-auto-imports.js';
+import { collectEcmaScopeContextPaths } from '../ecma-scope-context.js';
 
 /** Shape the orchestrator threads in via `RunScopeResolutionInput.resolutionConfig`. */
 interface TypescriptResolutionConfig {
@@ -153,6 +154,13 @@ const typescriptScopeResolver: ScopeResolver = {
   ownedMembersBindAtModuleScope: false,
 
   resolveImportTarget: makeTsResolveImportTarget(),
+  collectScopeContextPaths: (contextOptions) =>
+    collectEcmaScopeContextPaths({
+      ownLanguage: SupportedLanguages.TypeScript,
+      resolveImportTarget: typescriptScopeResolver.resolveImportTarget,
+      languageProvider: typescriptProvider,
+      ...contextOptions,
+    }),
   moduleExports: typescriptModuleExports,
 
   // Threaded into `resolveImportTarget` so tsconfig path aliases
