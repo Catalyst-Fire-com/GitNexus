@@ -300,9 +300,23 @@ export function emitCallableValueFlow(input: EmitCallableValueFlowInput): Callab
   // still count the declaration as a target, or an unresolvable RHS yields
   // zero CALLS for a call that resolved pre-flow (#2522 review finding 8).
   const formalConstrainedBindings = new Set<string>();
+  const seedCountByBinding = new Map<string, number>();
+  const dynamicFlowBindings = new Set<string>();
   for (const fact of facts) {
     if (fact.site.kind === 'formal') {
       formalConstrainedBindings.add(destinationKey(fact.filePath, fact.site.binding));
+    } else if (fact.site.kind === 'seed') {
+      const dest = destinationKey(fact.filePath, fact.site.destination);
+      seedCountByBinding.set(dest, (seedCountByBinding.get(dest) ?? 0) + 1);
+    } else if (
+      fact.site.kind === 'copy' ||
+      fact.site.kind === 'alias' ||
+      fact.site.kind === 'load' ||
+      fact.site.kind === 'address'
+    ) {
+      dynamicFlowBindings.add(destinationKey(fact.filePath, fact.site.destination));
+    } else if (fact.site.kind === 'store') {
+      dynamicFlowBindings.add(bindingKey(fact.filePath, fact.site.pointer));
     }
   }
 
@@ -825,7 +839,14 @@ export function emitCallableValueFlow(input: EmitCallableValueFlowInput): Callab
     const targets = dynamicCallees.get(key);
     if (targets === undefined || targets.size === 0) continue;
     resolvedInvokes++;
-    const confidence = targets.size === 1 ? 0.8 : 0.7;
+    const callee = invoke.site.callee;
+    const calleeKey = bindingKey(invoke.filePath, callee);
+    const isDirectStaticBinding =
+      (callee.indirection ?? 0) === 0 &&
+      !formalConstrainedBindings.has(calleeKey) &&
+      !dynamicFlowBindings.has(calleeKey) &&
+      (seedCountByBinding.get(calleeKey) ?? 0) <= 1;
+    const confidence = targets.size === 1 ? (isDirectStaticBinding ? 0.9 : 0.8) : 0.7;
     for (const target of targets.values()) {
       invokedTargetDefIds.add(target.def.nodeId);
       if (

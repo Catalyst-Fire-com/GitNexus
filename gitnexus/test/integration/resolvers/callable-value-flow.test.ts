@@ -1648,4 +1648,52 @@ pub fn main() void {
       ),
     ).toEqual([]);
   }, 60_000);
+
+  it('promotes single-seed lexical calls to 0.9 while keeping copies and formal parameters at 0.8 or 0.7', async () => {
+    const result = await runSource(
+      'ts',
+      `
+const directHelper = () => 1;
+const firstFn = () => 2;
+const secondFn = () => 3;
+
+export function callDirect() {
+  return directHelper();
+}
+
+export function callAlias() {
+  const alias = directHelper;
+  return alias();
+}
+
+function runOne(cb: () => number) {
+  return cb();
+}
+
+function runTwo(cb: () => number) {
+  return cb();
+}
+
+export function main() {
+  return runOne(firstFn) + runTwo(firstFn) + runTwo(secondFn);
+}
+`,
+    );
+
+    const calls = getRelationships(result, 'CALLS').filter(
+      (e) => e.rel.reason === 'callable-value-flow',
+    );
+    const directEdge = calls.find((e) => e.source === 'callDirect' && e.target === 'directHelper');
+    expect(directEdge?.rel.confidence).toBe(0.9);
+
+    const aliasEdge = calls.find((e) => e.source === 'callAlias' && e.target === 'directHelper');
+    expect(aliasEdge?.rel.confidence).toBe(0.8);
+
+    const runOneEdge = calls.find((e) => e.source === 'runOne' && e.target === 'firstFn');
+    expect(runOneEdge?.rel.confidence).toBe(0.8);
+
+    const runTwoEdges = calls.filter((e) => e.source === 'runTwo');
+    expect(runTwoEdges.map((e) => e.target).sort()).toEqual(['firstFn', 'secondFn']);
+    expect(runTwoEdges.every((e) => e.rel.confidence === 0.7)).toBe(true);
+  }, 60_000);
 });
