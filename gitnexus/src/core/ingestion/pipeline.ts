@@ -36,6 +36,7 @@ import {
   parsePhase,
   routesPhase,
   toolsPhase,
+  policyDispatchPhase,
   ormPhase,
   crossFilePhase,
   scopeResolutionPhase,
@@ -359,6 +360,7 @@ export function buildPhaseList(options?: PipelineOptions): PipelinePhase[] {
       .register(parsePhase)
       .register(routesPhase)
       .register(toolsPhase)
+      .register(policyDispatchPhase)
       .register(ormPhase)
       .register(crossFilePhase)
       .register(scopeResolutionPhase)
