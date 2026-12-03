@@ -1,3 +1,6 @@
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { createKnowledgeGraph } from '../../src/core/graph/graph.js';
 import { processesPhase } from '../../src/core/ingestion/pipeline-phases/processes.js';
@@ -159,5 +162,76 @@ describe('Tool handler and process linking phases', () => {
     expect(linkedEntriesByTool.get('Tool:alpha')).toEqual([alpha]);
     expect(linkedEntriesByTool.get('Tool:fallback_tool')).toEqual([fileEntry]);
     expect(linkedEntriesByTool.has('Tool:unresolved_tool')).toBe(false);
+  });
+
+  it('emits FETCHES edges from UI/client callTool and postTool sites to registered Tool nodes', async () => {
+    const repoDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gitnexus-ui-tool-'));
+    try {
+      fs.mkdirSync(path.join(repoDir, 'site/src'), { recursive: true });
+      fs.writeFileSync(
+        path.join(repoDir, 'site/src/Panel.tsx'),
+        [
+          'export function Panel() {',
+          '  callTool("person", { id: "I1" });',
+          '  postTool("overview", {});',
+          '  callTool("unknown_tool", {});',
+          '}',
+          '',
+        ].join('\n'),
+        'utf8',
+      );
+      const graph = createKnowledgeGraph();
+      const panelId = 'Function:site/src/Panel.tsx:Panel';
+      addNode(graph, 'File:site/src/Panel.tsx', 'File', 'Panel.tsx', 'site/src/Panel.tsx');
+      graph.addNode({
+        id: panelId,
+        label: 'Function',
+        properties: {
+          name: 'Panel',
+          filePath: 'site/src/Panel.tsx',
+          startLine: 1,
+          endLine: 5,
+          isExported: true,
+          content: '',
+        },
+      } satisfies GraphNode);
+
+      await toolsPhase.execute(
+        makeCtx(graph, repoDir),
+        new Map([
+          [
+            'parse',
+            phaseResult('parse', {
+              allToolDefs: [
+                {
+                  filePath: 'src/tools/person.ts',
+                  toolName: 'person',
+                  description: 'Read person',
+                  lineNumber: 1,
+                },
+                {
+                  filePath: 'src/tools/overview.ts',
+                  toolName: 'overview',
+                  description: 'Read overview',
+                  lineNumber: 1,
+                },
+              ],
+              allPaths: ['site/src/Panel.tsx'],
+            }),
+          ],
+        ]),
+      );
+
+      const fetches = graph.relationships
+        .filter((e) => e.type === 'FETCHES' && e.reason === 'tool-call')
+        .map((e) => ({ sourceId: e.sourceId, targetId: e.targetId, confidence: e.confidence }))
+        .sort((a, b) => a.targetId.localeCompare(b.targetId));
+      expect(fetches).toEqual([
+        { sourceId: panelId, targetId: 'Tool:overview', confidence: 0.95 },
+        { sourceId: panelId, targetId: 'Tool:person', confidence: 0.95 },
+      ]);
+    } finally {
+      fs.rmSync(repoDir, { recursive: true, force: true });
+    }
   });
 });

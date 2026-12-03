@@ -30,6 +30,66 @@ export interface ToolsOutput {
   toolDefs: ToolDef[];
 }
 
+function buildEnclosingCallableIndex(
+  graph: PipelineContext['graph'],
+): Map<string, Array<{ id: string; startLine: number; endLine: number }>> {
+  const byFile = new Map<string, Array<{ id: string; startLine: number; endLine: number }>>();
+  for (const node of graph.iterNodes()) {
+    if (node.label !== 'Function' && node.label !== 'Method') continue;
+    const filePath = node.properties.filePath;
+    const startLine = node.properties.startLine;
+    const endLine = node.properties.endLine;
+    if (
+      typeof filePath !== 'string' ||
+      typeof startLine !== 'number' ||
+      typeof endLine !== 'number'
+    ) {
+      continue;
+    }
+    let list = byFile.get(filePath);
+    if (list === undefined) {
+      list = [];
+      byFile.set(filePath, list);
+    }
+    list.push({ id: node.id, startLine, endLine });
+  }
+  return byFile;
+}
+
+function findEnclosingCallable(
+  byFile: Map<string, Array<{ id: string; startLine: number; endLine: number }>>,
+  filePath: string,
+  line: number,
+): string | undefined {
+  const entries = byFile.get(filePath);
+  if (entries === undefined) return undefined;
+  let bestId: string | undefined;
+  let bestSpan = Infinity;
+  for (const entry of entries) {
+    if (entry.startLine <= line && line <= entry.endLine) {
+      const span = entry.endLine - entry.startLine;
+      if (span < bestSpan) {
+        bestSpan = span;
+        bestId = entry.id;
+      }
+    }
+  }
+  return bestId;
+}
+
+const TOOL_CALL_CHECK_RE = /\b(?:callTool|postTool|invokeTool|runTool)\s*(?:<[^>]*>)?\s*\(/;
+const TOOL_CALL_PATTERN =
+  /\b(?:callTool|postTool|invokeTool|runTool)\s*(?:<[^>]*>)?\s*\(\s*['"]([a-zA-Z0-9_.:-]+)['"]/g;
+const TOOL_CALL_EXT_RE = /\.(?:ts|tsx|js|jsx|mts|mjs)$/;
+
+function countLinesBefore(content: string, index: number): number {
+  let line = 1;
+  for (let i = 0; i < index; i += 1) {
+    if (content.charCodeAt(i) === 10) line += 1;
+  }
+  return line;
+}
+
 function buildCallableByNameIndex(
   graph: PipelineContext['graph'],
 ): Map<string, Array<{ id: string; filePath: string }>> {
@@ -153,6 +213,51 @@ export const toolsPhase: PipelinePhase<ToolsOutput> = {
           confidence: 1.0,
           reason: 'tool-definition',
         });
+      }
+
+      // Emit UI/client -> Tool FETCHES edges for typed tool calls like callTool("person", ...).
+      const toolNodeIdByName = new Map(
+        toolDefs.map((td) => [td.name, generateId('Tool', td.name)]),
+      );
+      const callerCandidatePaths = allPaths.filter(
+        (p) =>
+          TOOL_CALL_EXT_RE.test(p) &&
+          !p.includes('node_modules') &&
+          !p.includes('/test/') &&
+          !p.includes('/tests/') &&
+          !p.includes('.test.') &&
+          !p.includes('.spec.') &&
+          !p.includes('__'),
+      );
+      if (callerCandidatePaths.length > 0) {
+        const enclosingIndex = buildEnclosingCallableIndex(ctx.graph);
+        const callerContents = await readFileContents(ctx.repoPath, callerCandidatePaths);
+        const seenUiToolEdges = new Set<string>();
+        for (const [filePath, content] of callerContents) {
+          if (!TOOL_CALL_CHECK_RE.test(content)) continue;
+          TOOL_CALL_PATTERN.lastIndex = 0;
+          let match: RegExpExecArray | null;
+          while ((match = TOOL_CALL_PATTERN.exec(content)) !== null) {
+            const toolName = match[1];
+            const toolNodeId = toolNodeIdByName.get(toolName);
+            if (toolNodeId === undefined) continue;
+            const line = countLinesBefore(content, match.index);
+            const callerId =
+              findEnclosingCallable(enclosingIndex, filePath, line) ?? generateId('File', filePath);
+            if (!ctx.graph.getNode(callerId)) continue;
+            const edgeKey = `${callerId}->${toolNodeId}`;
+            if (seenUiToolEdges.has(edgeKey)) continue;
+            seenUiToolEdges.add(edgeKey);
+            ctx.graph.addRelationship({
+              id: generateId('FETCHES', edgeKey),
+              sourceId: callerId,
+              targetId: toolNodeId,
+              type: 'FETCHES',
+              confidence: 0.95,
+              reason: 'tool-call',
+            });
+          }
+        }
       }
 
       if (isDev) {
