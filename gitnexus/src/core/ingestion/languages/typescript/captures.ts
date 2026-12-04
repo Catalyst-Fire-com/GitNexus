@@ -1759,6 +1759,62 @@ function synthesizeDestructuringBindings(root: SyntaxNode, out: CaptureMatch[]):
       ),
     });
   }
+  for (const call of relevantNodesRightFirst(root, ['call_expression'])) {
+    const args =
+      call.childForFieldName('arguments')?.namedChildren.filter((c) => c.type !== 'comment') ?? [];
+    if (args.length < 2) continue;
+    let importSpec: string | null = null;
+    for (const arg of args) {
+      if (arg.type !== 'arrow_function' && arg.type !== 'function_expression') continue;
+      let body: SyntaxNode | null = arg.childForFieldName('body');
+      if (body?.type === 'statement_block') {
+        const stmts = body.namedChildren.filter((c) => c.type !== 'comment');
+        body =
+          stmts.length === 1 && stmts[0]?.type === 'return_statement'
+            ? stmts[0].namedChild(0)
+            : null;
+      }
+      while (
+        body !== null &&
+        (body.type === 'parenthesized_expression' || body.type === 'await_expression')
+      ) {
+        body = body.namedChild(0);
+      }
+      if (
+        body !== null &&
+        body.type === 'call_expression' &&
+        body.childForFieldName('function')?.type === 'import'
+      ) {
+        const specArg = body.childForFieldName('arguments')?.namedChild(0);
+        if (specArg !== null && specArg !== undefined && specArg.type === 'string') {
+          importSpec = specArg.text.slice(1, -1);
+          break;
+        }
+      }
+    }
+    if (importSpec === null) continue;
+    const exportArg = args.find(
+      (arg) => arg.type === 'string' && /^[A-Za-z_$][\w$]*$/u.test(arg.text.slice(1, -1)),
+    );
+    if (exportArg === undefined) continue;
+    const exportName = exportArg.text.slice(1, -1);
+    const localName = `__gn_lazy_import_${call.startIndex}`;
+    const typeText = `typeof import("${importSpec}")`;
+    out.push({
+      '@type-binding.name': syntheticCapture('@type-binding.name', call, localName),
+      '@type-binding.type': syntheticCapture('@type-binding.type', call, typeText),
+      '@type-binding.annotation': syntheticCapture('@type-binding.annotation', call, typeText),
+    });
+    out.push({
+      '@reference.read.member': syntheticCapture(
+        '@reference.read.member',
+        exportArg,
+        exportArg.text,
+      ),
+      '@reference.receiver': syntheticCapture('@reference.receiver', exportArg, localName),
+      '@reference.name': syntheticCapture('@reference.name', exportArg, exportName),
+    });
+  }
   for (const param of relevantNodesRightFirst(root, ['required_parameter', 'optional_parameter'])) {
     const pattern = param.childForFieldName('pattern');
     if (pattern === undefined || pattern === null || pattern.type !== 'object_pattern') continue;

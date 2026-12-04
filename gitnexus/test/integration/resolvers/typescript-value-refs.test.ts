@@ -673,3 +673,74 @@ export function App() {
     expect(accesses.length).toBeGreaterThan(0);
   });
 });
+
+describe('Component-local closures, ternary fn refs, and lazy helper dynamic imports emit ACCESSES edges', () => {
+  let repoDir: string;
+  let result: PipelineResult;
+
+  beforeAll(async () => {
+    repoDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gn-tsx-local-closures-'));
+    writeFixtureRepo(repoDir, {
+      'src/ActivityPage.tsx': `
+export function ActivityBody() {
+  return <div />;
+}
+`,
+      'src/loaders.ts': `
+const later = (load: () => Promise<Record<string, unknown>>, name: string) => ({ load, name });
+export const ActivityBody = later(() => import('./ActivityPage'), 'ActivityBody');
+`,
+      'src/CardPage.tsx': `
+function Child({ close, press }: { close: () => void; press: () => void; label: string }) {
+  return <button onClick={close} onPointerDown={press} />;
+}
+export function CardPage() {
+  const label = 'plain-local';
+  const close = () => {};
+  const press = () => {};
+  return <Child close={close} press={press as never} label={label} />;
+}
+export function useDismiss(): [boolean, () => void] {
+  const dismiss = () => {};
+  return [false, dismiss];
+}
+function fnA() {}
+function fnB() {}
+export function pickHandler(flag: boolean) {
+  return flag ? fnA : fnB;
+}
+`,
+    });
+    result = await runPipelineFromRepo(repoDir, () => {}, {});
+  }, 120000);
+
+  afterAll(() => {
+    if (repoDir !== undefined) fs.rmSync(repoDir, { recursive: true, force: true });
+  });
+
+  it('links component-local closures (close, press, dismiss) via ACCESSES while ignoring plain local consts', () => {
+    const accesses = edgesFrom(getRelationships(result, 'ACCESSES'), 'src/CardPage.tsx');
+    expect(accesses.some((e) => e.source === 'CardPage' && e.target === 'close')).toBe(true);
+    expect(accesses.some((e) => e.source === 'CardPage' && e.target === 'press')).toBe(true);
+    expect(accesses.some((e) => e.source === 'useDismiss' && e.target === 'dismiss')).toBe(true);
+    expect(accesses.some((e) => e.target === 'label')).toBe(false);
+  });
+
+  it('links ternary function branches (fnA, fnB) via ACCESSES', () => {
+    const accesses = edgesFrom(getRelationships(result, 'ACCESSES'), 'src/CardPage.tsx');
+    expect(accesses.some((e) => e.source === 'pickHandler' && e.target === 'fnA')).toBe(true);
+    expect(accesses.some((e) => e.source === 'pickHandler' && e.target === 'fnB')).toBe(true);
+  });
+
+  it('links lazy(() => import(...), "ExportName") helper calls to target module and exported component', () => {
+    const imports = getRelationships(result, 'IMPORTS').filter(
+      (e) => e.sourceFilePath === 'src/loaders.ts' && e.targetFilePath === 'src/ActivityPage.tsx',
+    );
+    expect(imports.length).toBeGreaterThan(0);
+
+    const accesses = edgesFrom(getRelationships(result, 'ACCESSES'), 'src/loaders.ts').filter(
+      (e) => e.target === 'ActivityBody' && e.rel.targetId.includes('src/ActivityPage.tsx'),
+    );
+    expect(accesses.length).toBeGreaterThan(0);
+  });
+});

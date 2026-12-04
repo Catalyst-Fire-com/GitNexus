@@ -39,6 +39,7 @@
  */
 
 import { publishedNamespaceMember } from './scope-resolution/scope/published-namespace-member.js';
+import { isValueDefinitionLabel } from './utils/ast-helpers.js';
 import {
   buildClassRegistry,
   buildFieldRegistry,
@@ -559,7 +560,24 @@ function lookupForSite(
         site.explicitReceiver === undefined
           ? fieldHits.filter((hit) => hit.def?.type !== 'Property')
           : fieldHits;
-      if (receiverlessFieldHits.length > 0) return receiverlessFieldHits;
+      if (receiverlessFieldHits.length > 0) {
+        // A `const fn = () => {}` binding registers both a `Const` value def and
+        // a `Function` def at the same declaration line. Prefer the `Function`
+        // def on receiverless reads so component-local closures (`close={close}`)
+        // resolve to their `Function` node instead of being dropped as a
+        // function-local value read.
+        const topField = receiverlessFieldHits[0]!;
+        if (site.explicitReceiver === undefined && isValueDefinitionLabel(topField.def.type)) {
+          const methodHits = methodRegistry.lookup(site.name, lookupScope, lookupOptions);
+          const sameDeclMethod = methodHits.find(
+            (hit) =>
+              hit.def.filePath === topField.def.filePath &&
+              hit.def.declarationRange?.startLine === topField.def.declarationRange?.startLine,
+          );
+          if (sameDeclMethod !== undefined) return methodHits;
+        }
+        return receiverlessFieldHits;
+      }
       if (site.explicitReceiver !== undefined) return [];
       const methodHits = methodRegistry.lookup(site.name, lookupScope, lookupOptions);
       if (methodHits.length > 0) return methodHits;

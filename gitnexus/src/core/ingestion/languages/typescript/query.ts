@@ -1539,6 +1539,12 @@ ${nullTernaryQuery('typescript')}
 (subscript_expression
   object: (identifier) @reference.name @reference.read.identifier)
 
+(ternary_expression
+  consequence: (identifier) @reference.name @reference.read.identifier)
+
+(ternary_expression
+  alternative: (identifier) @reference.name @reference.read.identifier)
+
 ;; References — TYPE POSITION (R2-2). An annotation naming a declared type is
 ;; the only thing that makes that type's declaration reachable from the code
 ;; that depends on it, and TypeScript captured none: only cpp and csharp emitted
@@ -1619,6 +1625,10 @@ export const TSX_JSX_QUERY_SUFFIX = `
 ;; JSX expression bare-identifier reads: onClick={startCall}, onPointerDown={onPointerDown}, onLoad={onImgLoad}
 (jsx_expression
   (identifier) @reference.name @reference.read.identifier)
+
+(jsx_expression
+  (as_expression
+    (identifier) @reference.name @reference.read.identifier))
 `;
 
 let _tsParser: Parser | null = null;
