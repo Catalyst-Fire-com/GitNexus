@@ -655,6 +655,22 @@ describe('analyze-config (.gitnexusrc support, #243)', () => {
     expect(merged.defaultBranch).toBeUndefined();
   });
 
+  it('mergeAnalyzeOptions: CLI --drop-embeddings overrides config embeddings', () => {
+    const merged = mergeAnalyzeOptions(
+      { dropEmbeddings: true },
+      { embeddings: true, maxFileSize: '2048' },
+    );
+    expect(merged.dropEmbeddings).toBe(true);
+    expect(merged.embeddings).toBeUndefined();
+    expect(merged.maxFileSize).toBe('2048');
+  });
+
+  it('mergeAnalyzeOptions: CLI --embeddings overrides config dropEmbeddings', () => {
+    const merged = mergeAnalyzeOptions({ embeddings: true }, { dropEmbeddings: true });
+    expect(merged.embeddings).toBe(true);
+    expect(merged.dropEmbeddings).toBeUndefined();
+  });
+
   // ── #1996 tri-review hardening ─────────────────────────────────────
 
   it('validateBranchName rejects a backtick (breaks generated Markdown) (#1996)', () => {

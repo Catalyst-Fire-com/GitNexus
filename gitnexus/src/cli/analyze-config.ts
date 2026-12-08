@@ -524,6 +524,10 @@ export function mergeAnalyzeOptions(
   const merged: AnalyzeOptions = { ...cli };
   for (const key of Object.keys(config) as (keyof AnalyzeOptions)[]) {
     if (key === 'stats' || key === 'defaultBranch') continue; // handled below / by resolver
+    if (key === 'embeddings' && cli.dropEmbeddings === true) continue;
+    if (key === 'dropEmbeddings' && cli.embeddings !== undefined && cli.embeddings !== false) {
+      continue;
+    }
     if (merged[key] === undefined) {
       (merged as Record<string, unknown>)[key] = config[key];
     }
